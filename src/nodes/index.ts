@@ -1,0 +1,20 @@
+// Registers every node type. Each pack calls defineNode() at import time.
+import './obj.ts';
+import './sop_core.ts';
+import './sop_model.ts';
+import './sop_model2.ts';
+import './volume.ts';
+import './dynamics.ts';
+import './mat.ts';
+import './vop.ts';
+import './cop.ts';
+import './chop.ts';
+import './top.ts';
+import './rop.ts';
+import './lop.ts';
+import './dynamics2.ts';
+import './sop_curves.ts';
+import './heightfield.ts';
+import './kinefx.ts';
+import './uv.ts';
+import './packed.ts';

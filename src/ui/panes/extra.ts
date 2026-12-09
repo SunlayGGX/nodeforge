@@ -1,0 +1,22 @@
+// Feature pane modules and viewport extensions (each registers itself at import time).
+import './renderview.ts';
+import './compview.ts';
+import './motionfx.ts';
+import './animeditor.ts';
+import './pythonshell.ts';
+import './treeview.ts';
+import './perfmon.ts';
+import './assetbrowser.ts';
+import './matpalette.ts';
+import './takes.ts';
+import './tasks.ts';
+import '../volume_draw.ts';
+import '../material_view.ts';
+import '../ext/lop.ts';
+import '../ext/curves.ts';
+import '../ext/heightfield.ts';
+import '../ext/kinefx.ts';
+import '../ext/vex.ts';
+import '../ext/render.ts';
+import '../ext/dynamics2.ts';
+import '../ext/uv.ts';

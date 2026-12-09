@@ -1,0 +1,95 @@
+/* Parameter Editor, Animation Editor and Python Shell (own styling in the Houdini spirit). */
+
+/* ------------------------------------------------------------------ parameter editor */
+.parms { padding: 0 6px 16px; }
+.parms .ph { position: sticky; top: 0; z-index: 2; gap: 6px; margin: 0 -6px 4px; padding: 4px 6px; background: #2d2d2d; border-bottom: 1px solid var(--line); }
+.parms .ph-ico { width: 22px; height: 22px; }
+.parms .ptype { font-weight: 600; color: #e4e4e4; padding-right: 4px; }
+.parms .pname { height: 21px; font-weight: 600; }
+.parms .icon-btn { height: 21px; min-width: 24px; background: #3c3c3c; }
+.parms .prow { grid-template-columns: 136px minmax(0, 1fr); gap: 0 8px; min-height: 23px; margin: 0; }
+.parms .prow.wide { margin: 3px 0; }
+.parms .pl { font-size: 11.5px; color: #b8b8b8; }
+.parms .pl.changed, .parms .ptoggle.changed { color: #f2f2f2; font-weight: 600; }
+.parms .pl.exprlabel { cursor: pointer; }
+.parms .pl.exprlabel:hover { color: #9cc4ff; }
+.parms .pf { gap: 2px; }
+.parms .pf input[type='text'], .parms .pf select { height: 21px; padding: 1px 5px; background: #1b1b1b; border: 1px solid #121212; border-radius: 2px; }
+.parms .pf input[type='text']:hover { border-color: #4a4a4a; }
+/* number fields share three aligned columns, like Houdini's tuples; the slider fills the rest */
+.parms .pf.nums input[type='text'] { flex: 0 1 calc((100% - 4px) / 3); min-width: 30px; }
+.parms .pf.n4 input[type='text'] { flex: 1 1 0; }
+.parms .pf input[type='range'] { flex: 1 1 0; min-width: 40px; height: 14px; margin: 0 2px 0 6px; accent-color: #a0aab4; }
+.parms .pf input.expr { background: #2b4b70; border-color: #1c3350; color: #eef5ff; }
+.parms .pf input.expr.chref { background: #24585c; border-color: #173a3d; }
+.parms .pf input.expr.err { background: #6b2626; border-color: #401515; }
+.parms .pf input.keyed { background: #3a6633; border-color: #22401e; color: #f0fff0; }
+.parms .pf input.keyed.onkey { background: #5ea64f; border-color: #2f5a27; color: #fff; }
+.parms .pf select { appearance: none; padding-right: 20px; cursor: pointer;
+  background: #3b3b3b url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='5'%3E%3Cpath d='M0 0h8L4 5z' fill='%23bbb'/%3E%3C/svg%3E") no-repeat right 7px center; border-color: #1a1a1a; }
+.parms .pf select:hover { background-color: #474747; }
+.parms .swatch { width: 24px; height: 21px; flex: none; margin-right: 2px; }
+.parms .ptoggle { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; color: #c8c8c8; font-size: 11.5px; padding: 1px 4px 1px 0; border-radius: 2px; }
+.parms .ptoggle input { margin: 0; width: 14px; height: 14px; accent-color: #8fa6bd; }
+.parms .ptoggle.keyed { background: #3a6633; padding-left: 3px; }
+.parms .folder-tabs { margin-top: 6px; gap: 2px; padding-left: 2px; border-bottom: 1px solid #5c5c5c; }
+.parms .folder-tab { padding: 2px 12px; background: #2a2a2a; border: 1px solid #1d1d1d; border-bottom: none; border-radius: 4px 4px 0 0; color: #a8a8a8; font-size: 11.5px; }
+.parms .folder-tab:hover { background: #343434; color: #ddd; }
+.parms .folder-tab.active { background: #444; border-color: #5c5c5c; color: #fff; position: relative; top: 1px; }
+.parms .folder-body { padding: 4px 0 4px; margin-bottom: 4px; border: 1px solid #484848; border-top: none; background: #363636; }
+.parms .folder-body .folder-tabs { margin: 4px 4px 0; }
+.parms .folder-body .folder-body { margin: 0 4px 4px; background: #3a3a3a; }
+.parms .psep { margin: 5px 0; }
+.parms .pbutton { height: 22px; }
+
+/* value ladder (middle-drag on a number field) */
+.ladder { position: fixed; z-index: 3000; width: 72px; background: rgba(36,36,36,.94); border: 1px solid #0d0d0d; box-shadow: 0 6px 18px rgba(0,0,0,.6); pointer-events: none; font: 11px Consolas, ui-monospace, monospace; }
+.ladder-cell { height: 24px; display: flex; flex-direction: column; align-items: center; justify-content: center; color: #9a9a9a; border-bottom: 1px solid #2c2c2c; line-height: 1.1; }
+.ladder-cell.on { background: #4a5a6b; color: #fff; }
+.ladder-cell.on::after { content: attr(data-v); color: var(--sel); font-size: 10px; }
+
+/* dialogs: expression editor and parameter interface */
+.dlg[aria-label^='Edit Expression'] { max-width: 760px; }
+.dlg[aria-label^='Edit Expression'] .dlg-row { grid-template-columns: 1fr; }
+.dlg[aria-label^='Edit Expression'] .dlg-row > span:empty { display: none; }
+.dlg[aria-label^='Edit Expression'] textarea { width: 640px; min-height: 220px; resize: both; font: 12px/1.45 Consolas, ui-monospace, monospace; background: #1b1b1b; tab-size: 4; }
+.dlg.pi-dlg { width: 720px; max-width: 92vw; }
+.pi-main { display: flex; gap: 10px; height: 340px; }
+.pi-side { width: 230px; flex: none; display: flex; flex-direction: column; gap: 4px; }
+.pi-list { flex: 1; overflow: auto; background: var(--field); border: 1px solid #111; }
+.pi-item { padding: 2px 6px; cursor: default; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pi-item:hover { background: #333; }
+.pi-item.on { background: #4a5a6b; }
+.pi-tools { display: flex; gap: 3px; }
+.pi-form { flex: 1; display: flex; flex-direction: column; gap: 5px; overflow: auto; }
+.pi-form .dlg-row { grid-template-columns: 90px 1fr; }
+.pi-msg { font-size: 11px; }
+.pi-msg.err { color: #ff8080; }
+
+/* ------------------------------------------------------------------ animation editor */
+.ae-bar { display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 6px; background: #2c2c2c; border-bottom: 1px solid var(--line); flex: none; white-space: nowrap; overflow: hidden; }
+.ae-bar input { width: 70px; height: 20px; }
+.ae-bar input:disabled { opacity: .45; }
+.ae-hint { font-size: 10.5px; margin-left: 8px; overflow: hidden; text-overflow: ellipsis; }
+.ae-body { flex: 1; min-height: 0; display: flex; }
+.ae-list { width: 170px; flex: none; overflow: auto; background: #2c2c2c; border-right: 1px solid var(--line); padding: 2px 0; }
+.ae-list .empty { padding: 10px; text-align: left; font-size: 11px; }
+.ae-node { padding: 3px 6px 1px; color: var(--accent); font-weight: 600; font-size: 11px; }
+.ae-chan { display: flex; align-items: center; gap: 5px; padding: 1px 6px 1px 14px; cursor: pointer; user-select: none; font-family: Consolas, ui-monospace, monospace; font-size: 11.5px; }
+.ae-chan:hover { background: #383838; }
+.ae-chan input { margin: 0; }
+.ae-sw { width: 10px; height: 10px; border-radius: 2px; flex: none; }
+.ae-wrap { flex: 1; min-width: 0; position: relative; }
+.ae-graph { position: absolute; inset: 0; width: 100%; height: 100%; display: block; outline: none; cursor: default; touch-action: none; }
+
+/* ------------------------------------------------------------------ python shell */
+.pane-pythonshell { background: #1e1e1e; font: 12px/1.45 Consolas, ui-monospace, monospace; }
+.py-log { flex: 1; min-height: 0; overflow: auto; padding: 6px 8px; user-select: text; }
+.py-line { white-space: pre-wrap; word-break: break-word; color: #d8d8d8; }
+.py-echo { color: #8fb4d9; }
+.py-res { color: #e8e8e8; }
+.py-err { color: #ff7b72; }
+.py-info { color: #9a9a9a; }
+.py-row { display: flex; align-items: flex-start; gap: 6px; padding: 4px 8px; border-top: 1px solid #333; background: #232323; flex: none; }
+.py-prompt { color: #8fb4d9; padding-top: 2px; }
+.py-in { flex: 1; resize: none; border: none; background: transparent; padding: 2px 0; font: inherit; color: #f0f0f0; outline: none; }
