@@ -101,6 +101,11 @@ export function nodeDefs(context: Context): NodeDef[] {
  * Each factory gets the evaluating scene/node/frame and returns the function exposed to expressions.
  */
 export const exprExtensions: Record<string, (scene: Scene, node: Node, frame: number) => (...args: any[]) => unknown> = {};
+/**
+ * Extra parameter expression languages (Houdini sets the language per node: HScript or Python).
+ * `node.exprLang` picks one; unset means the built-in HScript-style evaluator.
+ */
+export const exprLanguages: Record<string, (src: string, ctx: { scene: Scene; node: Node; frame: number }) => unknown> = {};
 
 /** Digital asset (HDA): a saved subnet turned into a node type. */
 export interface AssetDef {
@@ -146,6 +151,8 @@ export class Node {
   flags: Flags = {};
   color?: string;
   comment?: string;
+  /** Parameter expression language (a key of `exprLanguages`); unset = HScript-style. */
+  exprLang?: string;
   /** Keyframes per channel name (tx, sizey, colorr …). */
   channels: Record<string, Key[]> = {};
   /** Spare / promoted parameters (subnets, digital assets, wrangles). */
@@ -335,7 +342,7 @@ function trimInputs(n: Node) {
 export type NodeJSON = {
   id: string; name: string; type: string; x: number; y: number;
   parms?: Record<string, ParmValue>; inputs?: (string | null)[]; flags?: Flags;
-  color?: string; comment?: string; channels?: Record<string, Key[]>; spare?: ParmDef[];
+  color?: string; comment?: string; exprLang?: string; channels?: Record<string, Key[]>; spare?: ParmDef[];
   locked?: GeometryJSON; children?: NetworkJSON;
 };
 export type NetworkJSON = { nodes: NodeJSON[]; boxes?: any[]; notes?: any[] };
@@ -472,10 +479,13 @@ export class Scene {
   evalParms(node: Node, frame = this.frame): Record<string, any> {
     const out: Record<string, any> = {};
     let timeDep = false;
+    // other languages (Python) are matched loosely: anything mentioning frame/time or a channel reference counts
+    const re = node.exprLang && node.exprLang !== 'hscript' ? /frame|time|\bch\w*\s*\(|eval/ : TIME_RE;
+    const timeRef = (r: unknown) => typeof r === 'string' && re.test(r);
     for (const d of node.allParms()) {
       out[d.name] = this.evalParm(node, d, frame, 0);
       const raw = node.parms[d.name];
-      if (!timeDep && ((typeof raw === 'string' && TIME_RE.test(raw)) || (Array.isArray(raw) && raw.some((r) => typeof r === 'string' && TIME_RE.test(r))))) timeDep = true;
+      if (!timeDep && (timeRef(raw) || (Array.isArray(raw) && raw.some(timeRef)))) timeDep = true;
       if (!timeDep) for (const c of channelNames(d)) if ((node.channels[c]?.length ?? 0) > 1) timeDep = true;
     }
     node.timeDep = timeDep;
@@ -515,7 +525,7 @@ export class Scene {
     if (s === '') return 0;
     if (!Number.isNaN(Number(s))) return Number(s);
     if (depth > 32) throw new Error('Expression references are too deep (cycle?)');
-    const r = Number(evalExpr(s, this.exprVars(node, frame), this.exprFns(node, frame, depth)));
+    const r = Number(this.evalExpression(s, node, frame, depth));
     if (!Number.isFinite(r)) throw new Error(`Expression "${s}" did not give a number`);
     return r;
   }
@@ -572,10 +582,20 @@ export class Scene {
     };
   }
 
+  /** Evaluates one parameter expression in the node's expression language. */
+  evalExpression(src: string, node: Node, frame: number, depth = 0): unknown {
+    if (node.exprLang && node.exprLang !== 'hscript') {
+      const lang = exprLanguages[node.exprLang];
+      if (!lang) throw new Error(`Expression language "${node.exprLang}" is not available`);
+      return lang(src, { scene: this, node, frame });
+    }
+    return evalExpr(src, this.exprVars(node, frame), this.exprFns(node, frame, depth));
+  }
+
   /** Expands backtick expressions and $F/$F4/$OS/$T variables in a string parm. */
   expandString(raw: string, node: Node, frame: number, depth = 0): string {
     if (!raw.includes('`') && !raw.includes('$')) return raw;
-    let s = raw.replace(/`([^`]*)`/g, (_, e) => String(evalExpr(e, this.exprVars(node, frame), this.exprFns(node, frame, depth + 1))));
+    let s = raw.replace(/`([^`]*)`/g, (_, e) => String(this.evalExpression(e, node, frame, depth + 1)));
     s = s.replace(/\$F(\d)/g, (_, d) => String(Math.round(frame)).padStart(+d, '0'));
     s = s.replace(/\$(OS|FF|F|T|FPS|HIP|JOB)\b/g, (_, v) => {
       const vars = this.exprVars(node, frame);
@@ -749,6 +769,7 @@ export class Scene {
     if (n.inputs.length) j.inputs = [...n.inputs];
     if (Object.values(n.flags).some(Boolean)) j.flags = { ...n.flags };
     if (n.color) j.color = n.color;
+    if (n.exprLang) j.exprLang = n.exprLang;
     if (n.comment) j.comment = n.comment;
     if (Object.keys(n.channels).length) j.channels = structuredClone(n.channels);
     if (n.spare.length) j.spare = n.spare.map((p) => ({ ...p, hideWhen: undefined }));
@@ -779,6 +800,7 @@ export class Scene {
       n.parms = nj.parms && typeof nj.parms === 'object' ? structuredClone(nj.parms) : {};
       n.flags = { ...(nj.flags ?? {}) };
       n.color = nj.color;
+      if (typeof nj.exprLang === 'string' && nj.exprLang) n.exprLang = nj.exprLang;
       n.comment = nj.comment;
       n.channels = nj.channels ? structuredClone(nj.channels) : {};
       n.spare = Array.isArray(nj.spare) ? nj.spare : [];

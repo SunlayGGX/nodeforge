@@ -418,7 +418,7 @@ export class ParmsPane {
         btn.addEventListener('click', async () => {
           const f = await pickFile('*/*');
           if (!f) return;
-          const text = /\.(png|jpe?g|exr|hdr|webp)$/i.test(f.name) ? await toDataURL(f) : await f.text();
+          const text = BINARY_FILE.test(f.name) ? await toDataURL(f) : await f.text();
           this.set(n, d, text);
           this.render();
         });
@@ -651,6 +651,9 @@ export class ParmsPane {
     return h('div', { className: 'ramp-wrap' }, cv, value);
   }
 }
+
+// binary files are stored as data URLs; readers sniff the decoded bytes (src/core/fileio.ts)
+const BINARY_FILE = /\.(png|jpe?g|exr|hdr|webp|tiff?|fbx|abc|glb|stl|ply|bgeo|usdc|usdz|wav|mp3|ogg|bin)$/i;
 
 function toDataURL(f: File): Promise<string> {
   return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result)); r.onerror = rej; r.readAsDataURL(f); });

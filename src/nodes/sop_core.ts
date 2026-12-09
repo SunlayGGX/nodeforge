@@ -4,7 +4,7 @@ import { Geometry } from '../core/geometry.ts';
 import { composeSRT, defineSop, P, type CookContext, type Node, type Scene } from '../core/scene.ts';
 import { noise3, rand, rng, runSnippet } from '../core/expr.ts';
 import { affectedPoints, groupMask, pointsOfPrims } from '../core/groups.ts';
-import { parseOBJ } from '../core/obj.ts';
+import { readGeometryFile } from '../core/fileio.ts';
 
 const TAU = Math.PI * 2;
 const usesTime = (code: string) => /@(Frame|Time)\b|\$F\b|\$T\b/.test(code);
@@ -205,11 +205,11 @@ defineSop({
 
 defineSop({
   type: 'file', label: 'File', category: 'Import', inputs: 0, icon: 'file',
-  parms: [P.file('file', 'Geometry File', '', { help: 'OBJ text, loaded with the Load button (browsers cannot read disk paths).' })],
-  help: 'Loads geometry from an OBJ file embedded in the scene.',
+  parms: [P.file('file', 'Geometry File', '', { help: 'Loaded with the Load button and embedded in the scene (browsers cannot read disk paths). The format is detected from the content.' })],
+  help: 'Loads geometry from a file embedded in the scene. OBJ is always available; other formats register readers in src/core/fileio.ts.',
   cook(_, p) {
     if (!p.file) throw new Error('No file loaded: use the Load button');
-    return parseOBJ(p.file);
+    return readGeometryFile(p.file);
   },
 });
 

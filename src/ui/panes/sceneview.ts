@@ -137,6 +137,7 @@ export class SceneView {
     this.views = KINDS.map((k) => new View(k));
     this.active = this.views[0];
     viewportHooks.camera = this.views[0].persp;
+    viewportHooks.app = this.app;
     this.overlay =h('canvas', { className: 'vp-overlay' });
     this.viewsEl = h('div', { className: 'vp-views' }, ...this.views.map((v) => v.el));
     this.info = h('div', { className: 'vp-info' });
@@ -529,6 +530,18 @@ export class SceneView {
     v.controls.mouseButtons.LEFT = nav ? THREE.MOUSE.ROTATE : null; // LMB selects unless navigating (Houdini: Alt/Space + LMB tumbles)
     if (e.button !== 0 || nav || (this.gizmo.object && this.gizmo.axis)) return;
     const b = v.el.getBoundingClientRect(), vr = this.vp.getBoundingClientRect();
+    if (viewportHooks.pointer.length) {
+      const rc = new THREE.Raycaster();
+      const rayAt = (m: PointerEvent) => (rc.setFromCamera(new THREE.Vector2(((m.clientX - b.left) / b.width) * 2 - 1, -((m.clientY - b.top) / b.height) * 2 + 1), v.camera), rc.ray.clone());
+      const ctx = { app: this.app, scene: this.app.scene, frame: this.app.scene.frame, cwd: this.app.cwd, camera: v.camera };
+      for (const hook of viewportHooks.pointer) {
+        const st = hook(e, rayAt(e), ctx);
+        if (!st) continue;
+        e.stopPropagation();
+        drag((m) => st.move?.(m, rayAt(m)), (u) => { st.up?.(u, rayAt(u)); this.requestRender(); });
+        return;
+      }
+    }
     const reg: PickRegion = { x0: e.clientX - b.left, y0: e.clientY - b.top, x1: e.clientX - b.left, y1: e.clientY - b.top, click: true };
     drag((m) => {
       reg.x1 = m.clientX - b.left;

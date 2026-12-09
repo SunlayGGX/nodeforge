@@ -1,7 +1,7 @@
 // ROP context (/out): Karma renders images with the path tracer, ROP Geometry Output writes OBJ files.
 import { defineNode, P, type Node, type ParmDef, type Scene } from '../core/scene.ts';
 import { Geometry } from '../core/geometry.ts';
-import { toOBJ } from '../core/obj.ts';
+import { writeGeometryFile } from '../core/fileio.ts';
 import { exportScene, type RenderScene } from '../render/scene_export.ts';
 import { registerIcon } from '../ui/icons.ts';
 
@@ -89,11 +89,12 @@ defineNode({
         if (!src) throw new Error('SOP Path does not point to a node');
         const g = src.context === 'obj' ? scene.objectGeometry(src, f) : scene.cook(src, f);
         if (!(g instanceof Geometry)) throw new Error(`${src.path()} has no geometry`);
-        download(basename(scene.parm(node, 'sopoutput', f), 'geo.obj'), toOBJ(g));
+        const name = basename(scene.parm(node, 'sopoutput', f), 'geo.obj'), data = writeGeometryFile(name, g);
+        download(name, typeof data === 'string' ? data : new Blob([data as Uint8Array<ArrayBuffer>]));
       }
     },
   },
-  help: 'Writes the geometry of a SOP (or of a geometry object) to Wavefront OBJ files, one per frame when a frame range is set. The browser downloads the files; $F4 in the file name becomes the zero-padded frame number.',
+  help: 'Writes the geometry of a SOP (or of a geometry object) to files in the format of the output extension (OBJ by default), one per frame when a frame range is set. The browser downloads the files; $F4 in the file name becomes the zero-padded frame number.',
 });
 
 registerIcon('karma', '<circle cx="12" cy="12" r="8"/><path d="M12 4l3 8-3 8M4 12h16" stroke-dasharray="2 2"/>', '#ff8fd0');
