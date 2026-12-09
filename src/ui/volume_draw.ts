@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import type { App } from '../app.ts';
 import type { Geometry, Volume } from '../core/geometry.ts';
 import { isSdf, sameGrid } from '../vol/grid.ts';
+import { hfLayers } from '../hf/hf.ts';
 import { viewportHooks, type DrawContext } from './viewport_hooks.ts';
 import { appendToObject, createSop, currentObject, registerShelfTool } from './shelf_registry.ts';
 import { registerIcon } from './icons.ts';
@@ -146,10 +147,11 @@ function volumeBox(ref: Volume, chans: (Volume | null)[], look: Look, sdf: boole
 }
 
 viewportHooks.geometry.push((geo: Geometry, ctx: DrawContext) => {
-  if (!geo.volumes.length) return [];
+  const hf = new Set(hfLayers(geo)), vols = geo.volumes.filter((v) => !hf.has(v)); // heightfields draw as terrain (ui/ext/heightfield.ts)
+  if (!vols.length) return [];
   const det = geo.detail as Record<string, any>, vmode = String(det.vis_mode ?? 'smoke');
   if (vmode === 'off') return [];
-  const find = (name: string) => geo.volumes.find((v) => v.name === name) ?? null;
+  const find = (name: string) => vols.find((v) => v.name === name) ?? null;
   const look: Look = {
     mode: vmode === 'heat' ? 1 : vmode === 'iso' ? 2 : 0, color: Array.isArray(det.vis_color) ? det.vis_color : [0.85, 0.85, 0.85],
     density: +(det.vis_density_scale ?? 1), emit: +(det.vis_emission_scale ?? 1), iso: +(det.vis_iso ?? 0.5),
@@ -158,7 +160,7 @@ viewportHooks.geometry.push((geo: Geometry, ctx: DrawContext) => {
   const out: THREE.Object3D[] = [];
   const main = dens && !isSdf(dens) ? dens : null;
   if (main || T || F) out.push(...volumeBox(main ?? T ?? F!, [main ?? T ?? F, T, F], look, false, ctx.ghost));
-  for (const v of geo.volumes) {
+  for (const v of vols) {
     if (v === main || v === T || v === F || /\.[xyz]$/.test(v.name)) continue;
     // distance volumes always draw as their zero iso surface; other fog volumes use the shared look
     if (isSdf(v)) out.push(...volumeBox(v, [v, null, null], { ...look, mode: 2, iso: 0, color: [0.7, 0.78, 0.95] }, true, ctx.ghost));

@@ -342,23 +342,39 @@ export type NetworkJSON = { nodes: NodeJSON[]; boxes?: any[]; notes?: any[] };
 export type SceneJSON = {
   format: 'nodeforge'; version: 2; frame: number; fps: number; range: [number, number];
   assets?: AssetDef[]; root: NetworkJSON;
+  /** Plain-JSON scene data owned by UI features (e.g. takes). */
+  extras?: Record<string, unknown>;
 };
 export type GeometryJSON = {
-  points: Record<string, Attrib>; prims: [number[], boolean][]; primAttribs: Record<string, Attrib>;
+  /** Packed prims are `[pts, closed, packedIndex, m]`, indexing `packed`. */
+  points: Record<string, Attrib>; prims: ([number[], boolean] | [number[], boolean, number, number[]])[]; primAttribs: Record<string, Attrib>;
+  vertexAttribs?: Record<string, Attrib>; packed?: GeometryJSON[];
   detail: Record<string, unknown>; volumes?: { name: string; res: number[]; min: number[]; max: number[]; data: number[]; background?: number }[];
 };
 
 export function geoToJSON(g: Geometry): GeometryJSON {
+  const shared = new Map<Geometry, number>(), packed: GeometryJSON[] = [];
+  const prims = g.prims.map((p): GeometryJSON['prims'][number] => {
+    if (!p.packed) return [p.pts, p.closed];
+    let i = shared.get(p.packed.geo);
+    if (i === undefined) shared.set(p.packed.geo, (i = packed.push(geoToJSON(p.packed.geo)) - 1));
+    return [p.pts, p.closed, i, p.packed.m];
+  });
   return {
-    points: g.points, prims: g.prims.map((p) => [p.pts, p.closed]), primAttribs: g.primAttribs, detail: g.detail,
+    points: g.points, prims, primAttribs: g.primAttribs, detail: g.detail,
+    ...(Object.keys(g.vertexAttribs).length ? { vertexAttribs: g.vertexAttribs } : {}),
+    ...(packed.length ? { packed } : {}),
     volumes: g.volumes.map((v) => ({ name: v.name, res: v.res, min: v.min, max: v.max, data: Array.from(v.data), background: v.background })),
   };
 }
 export function geoFromJSON(j: GeometryJSON): Geometry {
   const g = new Geometry();
+  const packed = (j.packed ?? []).map(geoFromJSON);
   g.points = structuredClone(j.points);
   g.primAttribs = structuredClone(j.primAttribs ?? {});
-  g.prims = (j.prims ?? []).map(([pts, closed]) => ({ pts: [...pts], closed }));
+  g.vertexAttribs = structuredClone(j.vertexAttribs ?? {});
+  g.prims = (j.prims ?? []).map(([pts, closed, pk, m]) => (pk !== undefined && packed[pk] ? { pts: [...pts], closed, packed: { geo: packed[pk], m: [...m!] } } : { pts: [...pts], closed }));
+  g.validateVertexAttribs();
   g.detail = structuredClone(j.detail ?? {});
   g.volumes = (j.volumes ?? []).map((v) => {
     const vol = new Volume(v.name, v.res as any, v.min as any, v.max as any, Float32Array.from(v.data));
@@ -386,6 +402,8 @@ export class Scene {
   /** Bumped on every edit; simulations reset when it changes. */
   version = 0;
   assets = new Map<string, AssetDef>();
+  /** Plain-JSON data saved with the scene for features outside the core (keyed by feature, e.g. `takes`). */
+  extras: Record<string, unknown> = {};
   nodesById = new Map<string, Node>();
   private idc = 0;
   private cooking = new Set<Node>();
@@ -652,6 +670,8 @@ export class Scene {
       node.warning = undefined;
       const res = def.cook ? def.cook(inputs, p, this.cookContext(node, frame)) : null;
       node.out = (def.outputs ?? 1) > 1 ? res : [res];
+      // nodes that rebuild prims without knowing about vertex attributes leave them stale; drop those instead of misindexing
+      for (const o of node.out!) if (o instanceof Geometry) o.validateVertexAttribs();
       node.sig = sig;
       node.error = undefined;
       node.cookCount++;
@@ -793,6 +813,7 @@ export class Scene {
     return {
       format: 'nodeforge', version: 2, frame: this.frame, fps: this.fps, range: [...this.range],
       assets: [...this.assets.values()], root: this.netToJSON(this.root.net!),
+      ...(Object.keys(this.extras).length ? { extras: structuredClone(this.extras) } : {}),
     };
   }
 
@@ -818,6 +839,7 @@ export class Scene {
     this.frame = Number.isFinite(d.frame) ? d.frame : 1;
     this.fps = d.fps > 0 ? d.fps : 24;
     this.range = Array.isArray(d.range) && d.range.length === 2 ? [+d.range[0], +d.range[1]] : [1, 240];
+    this.extras = d.extras && typeof d.extras === 'object' ? structuredClone(d.extras) : {};
     this.touch();
   }
 

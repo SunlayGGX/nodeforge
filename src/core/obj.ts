@@ -22,7 +22,8 @@ export function parseOBJ(text: string): Geometry {
   return g;
 }
 
-export function toOBJ(g: Geometry): string {
+export function toOBJ(geo: Geometry): string {
+  const g = geo.unpack();
   const out = ['# Nodeforge OBJ export'];
   const P = g.P;
   for (let i = 0; i < P.length; i += 3) out.push(`v ${P[i]} ${P[i + 1]} ${P[i + 2]}`);

@@ -11,7 +11,7 @@ export type FlipOpts = {
 };
 
 /** Jittered sample points (spacing `sep`) inside a source: closed polygons, a volume (>0, or <=0 for a 'surface' SDF), or its points. */
-export function sourcePoints(g: Geometry, sep: number, lo: number[], hi: number[], seed: number): number[] {
+export function sourcePoints(g: Geometry, sep: number, lo: number[], hi: number[], seed: number, jitter = 0.5): number[] {
   const r = rng(seed + 1), out: number[] = [];
   const tris = triangulate(g), vol = g.volumes[0];
   const inBox = (x: number, y: number, z: number) => x >= lo[0] && y >= lo[1] && z >= lo[2] && x <= hi[0] && y <= hi[1] && z <= hi[2];
@@ -45,7 +45,7 @@ export function sourcePoints(g: Geometry, sep: number, lo: number[], hi: number[
   for (let z = a[2] + sep / 2; z < b[2]; z += sep)
     for (let y = a[1] + sep / 2; y < b[1]; y += sep)
       for (let x = a[0] + sep / 2; x < b[0]; x += sep) {
-        const px = x + (r() - 0.5) * sep * 0.5, py = y + (r() - 0.5) * sep * 0.5, pz = z + (r() - 0.5) * sep * 0.5;
+        const px = x + (r() - 0.5) * sep * jitter, py = y + (r() - 0.5) * sep * jitter, pz = z + (r() - 0.5) * sep * jitter;
         if (inBox(px, py, pz) && inside(px, py, pz)) out.push(px, py, pz);
       }
   return out;

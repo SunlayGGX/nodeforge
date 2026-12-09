@@ -62,6 +62,7 @@ export function buildShell(root: HTMLElement, app: App): PaneLayout {
   }
   const desk = h('select', { className: 'desk-select', 'aria-label': 'Desktop' }, ...Object.keys(DESKTOPS).map((d) => h('option', { value: d, selected: d === layout.desktop }, d)));
   desk.addEventListener('change', () => layout.setDesktop(desk.value));
+  layout.onDesktop = (d) => (desk.value = d);
   menubar.append(h('span', { className: 'grow' }), h('span', { className: 'muted' }, 'Desktop'), desk);
 
   // shelves: two shelf sets side by side, each with tabs and tool buttons

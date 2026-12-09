@@ -1,6 +1,7 @@
 // Vellum: XPBD constraint building and a small-steps solver (distance, bend, strut, pressure; ground + mesh collisions).
 import type { Geometry } from '../core/geometry.ts';
 import { TriMesh, triangulate } from './trimesh.ts';
+import { GrainContacts } from '../sim2/grains.ts';
 
 /**
  * Constraint set carried on the geometry as `detail.vellum` (JSON-friendly, point indices).
@@ -129,6 +130,8 @@ export class VellumSim {
   pin0: Float64Array;
   pin1: Float64Array;
   collider: TriMesh | null = null;
+  /** Particle-particle contacts for points with i@isgrain (Vellum grains). */
+  grains: GrainContacts | null = null;
 
   constructor(g: Geometry, d: VellumData, mass: ArrayLike<number>, thick: ArrayLike<number>, pin: ArrayLike<boolean>) {
     const n = (this.n = g.numPoints);
@@ -160,6 +163,9 @@ export class VellumSim {
       .filter((p) => p.tris.every((i) => i < n))
       .map((p) => { const tris = Int32Array.from(p.tris); return { tris, rest: signedVolume(this.x, tris) * p.scale, alpha: 1 / p.stiff, lambda: 0 }; });
     this.grad = new Float64Array(n * 3);
+    const ig = g.points.isgrain?.data;
+    const gi = ig ? Array.from({ length: n }, (_, i) => i).filter((i) => ig[i]) : [];
+    if (gi.length) this.grains = new GrainContacts(gi);
   }
 
   /** Shifts end-of-frame pin targets to the start and reads new ones (animated input points). */
@@ -188,7 +194,12 @@ export class VellumSim {
         for (let c = 0; c < 3; c++) x[pins[k] * 3 + c] = this.pin0[k * 3 + c] + (this.pin1[k * 3 + c] - this.pin0[k * 3 + c]) * f;
       this.lambda.fill(0);
       for (const p of this.press) p.lambda = 0;
-      for (let it = 0; it < o.iterations; it++) this.solveDistance(ih2), this.solvePressure(ih2);
+      const G = this.grains;
+      if (G) G.findPairs(x, this.thick, this.thick[G.idx[0]]);
+      for (let it = 0; it < o.iterations; it++) {
+        this.solveDistance(ih2), this.solvePressure(ih2);
+        if (G) G.solve(x, prev, w, this.thick, o.friction), o.ground && G.ground(x, prev, w, this.thick, o.groundY, o.friction);
+      }
       this.collide(o);
       for (let j = 0; j < n * 3; j++) v[j] = (x[j] - prev[j]) / h;
     }

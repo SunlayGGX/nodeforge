@@ -10,6 +10,7 @@ import { download, drag, h, isTyping } from '../dom.ts';
 import { showMenu, type MenuItem } from '../menu.ts';
 import { registerPane } from '../panes.ts';
 import { appendToObject } from '../shelf_registry.ts';
+import { edgePattern } from '../../geo2/topo.ts';
 import { viewportHooks, type DrawContext } from '../viewport_hooks.ts';
 import { buildObjects, disposeTree, EDGE_KEY, type DisplayOpts, type PickData, type Shading } from '../viewport/build.ts';
 import { recordFlipbook } from '../viewport/flipbook.ts';
@@ -650,7 +651,13 @@ export class SceneView {
 
   /** Delete: appends a Blast SOP for the component selection. */
   private blastSelection(): void {
-    if (this.selMode === 'edges') return this.app.status('Deleting edges is not supported; select points or primitives', 'warn');
+    if (this.selMode === 'edges') {
+      // Houdini deletes edges by dissolving them (the faces on both sides merge)
+      const group = edgePattern(this.comp.ids);
+      if (!group) return;
+      this.comp.ids.clear();
+      return this.act(() => appendToObject(this.app, 'dissolve', { grouptype: 'edges', group }));
+    }
     const g = this.compGroup();
     if (!g) return;
     this.comp.ids.clear();
@@ -669,6 +676,11 @@ export class SceneView {
   }
 
   private async createGroup(): Promise<void> {
+    if (this.selMode === 'edges' && this.comp.ids.size) {
+      const r = await formDialog('Create Edge Group', [{ name: 'name', label: 'Group Name', value: 'edges1' }]);
+      if (r) this.act(() => appendToObject(this.app, 'groupedges', { groupname: String(r.name), basegroup: edgePattern(this.comp.ids) }));
+      return;
+    }
     const g = this.compGroup();
     if (!g) return this.app.status('Select points or primitives first', 'warn');
     const def = registry.get(defKey('sop', 'groupcreate'));
@@ -743,7 +755,10 @@ export class SceneView {
     if (this.comp.obj !== cur) (this.comp.obj = cur), this.comp.ids.clear();
     let pts = 0, prims = 0;
     const t0 = performance.now();
-    const stage = this.app.cwd.context === 'lop';
+    // inside a LOP network, or a SOP/MAT network nested in a LOP node, the viewport shows the stage only
+    let lopOwner: Node | null = this.app.cwd.owner;
+    while (lopOwner && lopOwner.context !== 'lop') lopOwner = lopOwner.parent?.owner ?? null;
+    const stage = this.app.cwd.context === 'lop' || !!lopOwner;
     for (const hook of viewportHooks.world) for (const o of hook({ scene: sc, frame, cwd: this.app.cwd })) this.content.add(o);
     for (const obj of stage ? [] : sc.objects()) {
       const world = sc.worldTransform(obj, frame);

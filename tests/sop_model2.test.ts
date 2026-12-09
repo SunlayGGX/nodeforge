@@ -178,8 +178,8 @@ test('polyreduce, polybevel, triangulate2d, uvproject', () => {
   const fit = cook('triangulate2d', {}, [grid]);
   assert.equal(fit.prims.length, 2 * 4 * 3);
 
-  const uv = cook('uvproject', {}, [grid]);
+  const uv = cook('uvproject', { class: 'point' }, [grid]);
   assert.equal(uv.points.uv.size, 3);
-  const cyl = cook('uvtexture', { type: 'cylin', axis: 'y' }, [cook('tube')]);
+  const cyl = cook('uvtexture', { type: 'cylin', axis: 'y', class: 'point' }, [cook('tube')]);
   assert.ok(cyl.points.uv.data.every((x: number) => x >= 0 && x <= 1));
 });

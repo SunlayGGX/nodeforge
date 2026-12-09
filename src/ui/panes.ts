@@ -59,6 +59,11 @@ export const DESKTOPS: Record<string, () => Layout> = {
     a: { split: 'h', ratio: 0.5, a: leaf('sceneview'), b: leaf('renderview') },
     b: { split: 'v', ratio: 0.45, a: leaf('parms'), b: leaf('network', 'matpalette') },
   }),
+  Solaris: () => ({
+    split: 'h', ratio: 0.58,
+    a: { split: 'v', ratio: 0.68, a: leaf('sceneview', 'renderview'), b: leaf('scenegraphdetails', 'spreadsheet') },
+    b: { split: 'v', ratio: 0.42, a: { split: 'h', ratio: 0.5, a: leaf('scenegraph'), b: leaf('parms') }, b: leaf('network', 'matpalette') },
+  }),
 };
 
 type Live = { host: HTMLElement; inst: PaneInstance; type: string };
@@ -93,9 +98,13 @@ export class PaneLayout {
     localStorage.setItem('nodeforge.layout', JSON.stringify({ desktop: this.desktop, layout: this.root }));
   }
 
+  /** Called after the desktop changes (the menubar selector listens). */
+  onDesktop: ((name: string) => void) | null = null;
+
   setDesktop(name: string): void {
     if (!DESKTOPS[name]) return;
     this.desktop = name;
+    this.onDesktop?.(name);
     this.root = DESKTOPS[name]();
     this.maximized = null;
     this.render();

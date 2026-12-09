@@ -42,7 +42,7 @@ export const examples: Record<string, (s: Scene) => void> = {
       popnet1: { type: 'popnet', x: 0, y: 70, parms: { birthrate: 30, vel: [0, 7, 0], spread: 2.5, life: 3, turb: 4 }, inputs: ['emitter'] },
       age_color: {
         type: 'attribwrangle', x: 0, y: 140, inputs: ['popnet1'],
-        parms: { snippet: 'const t = @age / @life;\n@Cd = [1, fit(t, 0, 1, 0.9, 0.1), 0.15];\nf@pscale = fit(t, 0, 1, 1, 0.3);' },
+        parms: { snippet: 'float t = @age / @life;\n@Cd = set(1, fit(t, 0, 1, 0.9, 0.1), 0.15);\nf@pscale = fit(t, 0, 1, 1, 0.3);' },
       },
       box1: { type: 'box', x: 200, y: 140, parms: { size: [0.08, 0.08, 0.08] } },
       copytopoints1: { type: 'copytopoints', x: 100, y: 210, parms: { usenormal: false }, inputs: ['box1', 'age_color'] },
@@ -89,7 +89,7 @@ export const examples: Record<string, (s: Scene) => void> = {
       grid: { type: 'grid', x: 0, y: 0, parms: { size: [50, 50], rows: 120, cols: 120 } },
       spectrum: { type: 'oceanspectrum', x: 180, y: 0 },
       evaluate: { type: 'oceanevaluate', x: 0, y: 70, inputs: ['grid', 'spectrum'] },
-      foam: { type: 'attribwrangle', x: 0, y: 140, inputs: ['evaluate'], parms: { snippet: '// whitecaps from the cusp attribute\nconst f = clamp(@cusp * 2, 0, 1);\n@Cd = lerp([0.05, 0.25, 0.4], [0.9, 0.95, 1], f);' } },
+      foam: { type: 'attribwrangle', x: 0, y: 140, inputs: ['evaluate'], parms: { snippet: '// whitecaps from the cusp attribute\nfloat f = clamp(@cusp * 2, 0, 1);\n@Cd = lerp({0.05, 0.25, 0.4}, {0.9, 0.95, 1}, f);' } },
     }),
 
   'Wrangle ripple': (s) =>
@@ -97,7 +97,7 @@ export const examples: Record<string, (s: Scene) => void> = {
       grid1: { type: 'grid', x: 0, y: 0, parms: { rows: 80, cols: 80 } },
       ripple: {
         type: 'attribwrangle', x: 0, y: 70, inputs: ['grid1'],
-        parms: { snippet: 'const d = length(@P);\n@P.y = sin(d * 2 - @Frame * 0.2) * 0.4 / (1 + d * 0.3);\n@Cd = [0.1, 0.45 + @P.y, 0.9];' },
+        parms: { snippet: 'float d = length(@P);\n@P.y = sin(d * 2 - @Frame * 0.2) * 0.4 / (1 + d * 0.3);\n@Cd = set(0.1, 0.45 + @P.y, 0.9);' },
       },
     }),
 };

@@ -1,0 +1,60 @@
+<!--
+  Nodeforge MSI (WiX Toolset v5). Built by scripts/package-win.mjs:
+    wix build installer/Nodeforge.wxs installer/ui.wxs -arch x64 -d Version=… -bindpath app=<packaged app folder>
+                -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext -o release/Nodeforge-<version>-x64.msi
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Nodeforge" Manufacturer="Nodeforge" Version="$(Version)" Language="1033"
+           UpgradeCode="E5EFCF65-D898-42CF-8D69-42ABD8F4E7E8" Scope="perMachine" InstallerVersion="500">
+    <SummaryInformation Description="Nodeforge $(Version) Setup" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Add or Remove Programs entry -->
+    <Icon Id="AppIcon" SourceFile="build\icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/SunlayGGX/nodeforge" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/SunlayGGX/nodeforge/issues" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <!-- Shortcut choices from the Shortcuts page (checked by default; msiexec INSTALLDESKTOPSHORTCUT="" turns one off) -->
+    <Property Id="INSTALLDESKTOPSHORTCUT" Value="1" Secure="yes" />
+    <Property Id="INSTALLSTARTMENUSHORTCUT" Value="1" Secure="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Nodeforge" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Files Include="!(bindpath.app)\**" />
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder" Condition="INSTALLSTARTMENUSHORTCUT = 1">
+      <Shortcut Id="StartMenuShortcut" Name="Nodeforge" Description="Procedural node-based 3D" Target="[INSTALLFOLDER]Nodeforge.exe" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
+      <RegistryValue Root="HKCU" Key="Software\Nodeforge" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+    <Component Id="DesktopShortcut" Directory="DesktopFolder" Condition="INSTALLDESKTOPSHORTCUT = 1">
+      <Shortcut Id="DesktopShortcut" Name="Nodeforge" Description="Procedural node-based 3D" Target="[INSTALLFOLDER]Nodeforge.exe" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
+      <RegistryValue Root="HKCU" Key="Software\Nodeforge" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Feature Id="Main" Title="Nodeforge" AllowAbsent="no">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+
+    <!-- Wizard: Welcome, License, Install folder, Shortcuts, Ready, Progress, Finish (with "Launch Nodeforge") -->
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="installer\license.rtf" />
+    <WixVariable Id="WixUIBannerBmp" Value="build\installer-banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="build\installer-dialog.bmp" />
+    <UIRef Id="NodeforgeUI" />
+
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Nodeforge" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <CustomAction Id="LaunchApplication" BinaryRef="Wix4UtilCA_X64" DllEntry="WixShellExec" Impersonate="yes" />
+  </Package>
+</Wix>

@@ -1,4 +1,5 @@
 import './parms.css';
+import { attachVexHighlight } from '../../vex/highlight.ts';
 import type { App } from '../../app.ts';
 import { channelNames, defaultRamp, isRamp, parmSize, type Node, type ParmDef, type ParmType, type ParmValue, type Ramp } from '../../core/scene.ts';
 import { drag, h, pickFile } from '../dom.ts';
@@ -408,7 +409,7 @@ export class ParmsPane {
           if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); apply(); }
           if (e.key === 'Tab') { e.preventDefault(); ta.setRangeText('    ', ta.selectionStart, ta.selectionEnd, 'end'); }
         });
-        fields.append(ta);
+        fields.append(d.label === 'VEXpression' ? attachVexHighlight(ta) : ta);
         break;
       }
       case 'file': {

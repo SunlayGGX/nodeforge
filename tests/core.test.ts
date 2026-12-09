@@ -60,7 +60,7 @@ test('merge unions attributes, strings and groups', () => {
   a.setGroup('point', 'top', a.P.map((_, i) => i).filter((i) => i % 3 === 1).map((i) => a.P[i] > 0));
   const m = Geometry.merge([a, cook('box')]);
   assert.equal(m.numPoints, 16);
-  assert.deepEqual(m.points.Cd.data.slice(45), [0, 0, 0]);
+  assert.deepEqual(m.points.Cd.data.slice(45), [1, 1, 1]); // missing Cd gets Houdini's default (white)
   assert.deepEqual(m.primAttribs.name.data, [...Array(6).fill('a'), ...Array(6).fill('')]);
   assert.deepEqual(m.group('point', 'top')!.filter(Boolean).length, 4);
   assert.deepEqual(m.prims[6].pts, [8, 10, 11, 9]);
@@ -157,7 +157,7 @@ test('wrangle: attributes, inputs, geometry creation', () => {
   assert.equal(prim.primAttribs.P, undefined);
   const two = cook('attribwrangle', { snippet: '@P = point(1, "P", @ptnum);' }, [cook('box'), cook('box', { t: [5, 0, 0] })]);
   assert.equal(two.bbox().min.x, 4.5);
-  const add = cook('attribwrangle', { class: 'detail', snippet: 'const a = addpoint(0, [0,5,0]); const b = addpoint(0, [0,6,0]); addprim(0, "polyline", a, b); removeprim(0, 0, false);' }, [cook('box')]);
+  const add = cook('attribwrangle', { class: 'detail', snippet: 'int a = addpoint(0, {0,5,0}); int b = addpoint(0, {0,6,0}); addprim(0, "polyline", a, b); removeprim(0, 0, 0);' }, [cook('box')]);
   assert.equal(add.numPoints, 10);
   assert.equal(add.prims.length, 6);
   assert.equal(add.prims.at(-1)!.closed, false);
@@ -197,7 +197,7 @@ test('subdivide, polyextrude, scatter, mountain, normal', () => {
   const flat = cook('grid');
   assert.notDeepEqual(cook('mountain', {}, [flat]).P, flat.P);
   assert.equal(flat.bbox().max.y, 0, 'input not mutated');
-  const n = cook('normal', {}, [cook('sphere')]);
+  const n = cook('normal', { type: 'point' }, [cook('sphere')]);
   assert.ok(Math.abs(n.points.N.data[1] - 1) < 1e-9);
 });
 

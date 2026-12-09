@@ -1,7 +1,10 @@
-// Render View pane: progressive path-traced render of a scene camera or the Scene View camera.
+// Render View pane: progressive path-traced render of a scene camera or the Scene View camera, on the GPU or CPU,
+// with AOV display, denoising and IPR (re-render on scene changes).
 import type { App } from '../../app.ts';
 import { ropHooks, type KarmaSettings } from '../../nodes/rop.ts';
-import { RenderJob } from '../../render/client.ts';
+import { AOVS, develop, type AovName } from '../../render/aov.ts';
+import { defaultEngine, RenderJob, startRender, type Engine, type Job } from '../../render/client.ts';
+import { gpuAvailable } from '../../render/gpu.ts';
 import { exportScene } from '../../render/scene_export.ts';
 import type { RenderProgress } from '../../render/worker.ts';
 import { download, h } from '../dom.ts';
@@ -26,32 +29,44 @@ ropHooks.renderView = renderCurrentView;
 
 class RenderView {
   private app: App;
-  private job: RenderJob | null = null;
+  private job: Job | null = null;
   private canvas = h('canvas', { width: 640, height: 360, style: S({ width: '100%', height: '100%', objectFit: 'contain' }) });
   private camSel = h('select', { title: 'Camera', 'aria-label': 'Camera' });
+  private engSel = h('select', { title: 'Render engine', 'aria-label': 'Render engine' },
+    h('option', { value: 'gpu', disabled: !gpuAvailable() }, 'XPU (GPU)'), h('option', { value: 'cpu' }, 'CPU'));
   private resSel = h('select', { title: 'Resolution scale', 'aria-label': 'Resolution scale' }, ...[1, 0.5, 0.25].map((v) => h('option', { value: String(v), selected: v === 0.5 }, `${v * 100}%`)));
+  private aovSel = h('select', { title: 'Displayed AOV', 'aria-label': 'Displayed AOV' }, ...AOVS.map((a) => h('option', { value: a }, a[0].toUpperCase() + a.slice(1))));
   private spp = h('input', { type: 'number', value: '64', min: '1', max: '4096', title: 'Samples per pixel', 'aria-label': 'Samples per pixel', style: S({ width: '56px' }) });
-  private auto = h('input', { type: 'checkbox', title: 'Re-render when the scene changes' });
+  private ipr = h('input', { type: 'checkbox', title: 'Interactive: re-render when the scene changes' });
+  private dof = h('input', { type: 'checkbox', title: "Depth of field from the camera's F-Stop and Focus Distance" });
+  private denoise = h('input', { type: 'checkbox', title: 'Denoise (edge-aware à-trous filter guided by albedo and normals)' });
   private info = h('span', { className: 'muted', role: 'status' }, 'Press Render');
   private last: RenderProgress | null = null;
+  private spp0 = 0;
+  private denoisedAt = 0;
   private timer = 0;
   private off: (() => void)[] = [];
 
   constructor(host: HTMLElement, app: App) {
     this.app = app;
+    this.engSel.value = defaultEngine();
     const btn = (label: string, title: string, fn: () => void) => h('button', { title, onclick: fn }, label);
+    const check = (box: HTMLInputElement, label: string) => h('label', { title: box.title }, box, ' ' + label);
+    const redisplay = () => this.last && this.show(this.last, true);
+    this.aovSel.onchange = redisplay;
+    this.denoise.onchange = redisplay;
     const bar = h('div', { role: 'toolbar', 'aria-label': 'Render', style: S({ display: 'flex', gap: '6px', alignItems: 'center', padding: '4px 6px', flexWrap: 'wrap' }) },
       btn('▶ Render', 'Render (restart)', () => this.render()), btn('■ Stop', 'Stop rendering', () => this.stop()),
-      this.camSel, this.resSel, h('label', { title: 'Samples per pixel' }, 'Samples ', this.spp),
-      h('label', { title: 'Re-render when the scene changes' }, this.auto, ' Auto'),
-      btn('Save Image', 'Save the image as PNG', () => this.save()), this.info);
+      this.engSel, this.camSel, this.resSel, h('label', { title: 'Samples per pixel' }, 'Samples ', this.spp),
+      check(this.ipr, 'IPR'), check(this.dof, 'DOF'), this.aovSel, check(this.denoise, 'Denoise'),
+      btn('Save Image', 'Save the displayed image as PNG', () => this.save()), this.info);
     const view = h('div', { style: S({ flex: '1', minHeight: '0', background: '#1b1b1b', padding: '4px' }) }, this.canvas);
     host.append(bar, view);
     this.refreshCams();
     const kick = () => {
-      if (!this.auto.checked) return;
+      if (!this.ipr.checked) return;
       clearTimeout(this.timer);
-      this.timer = window.setTimeout(() => this.render(), 300);
+      this.timer = window.setTimeout(() => this.render(), 150);
     };
     this.off.push(app.on('changed', () => (this.refreshCams(), kick())), app.on('loaded', () => this.refreshCams()), app.on('frame', kick));
     live = this;
@@ -88,23 +103,40 @@ class RenderView {
       const base = isCam ? [sc.parm(camNode!, 'resx'), sc.parm(camNode!, 'resy')] : [1280, Math.round(1280 / (v?.aspect ?? 16 / 9))];
       [resx, resy] = base.map((x) => Math.max(1, Math.round(x * k)));
     }
+    if (s?.denoise) this.denoise.checked = true;
     const spp = s?.spp ?? Math.max(1, +this.spp.value || 1), maxDepth = s?.maxDepth ?? 6;
+    const engine: Engine = s?.engine === 'cpu' ? 'cpu' : s?.engine ? defaultEngine() : (this.engSel.value as Engine);
     try {
-      const rs = exportScene(sc, sc.frame, { camera: isCam ? cam : undefined, view: v ?? undefined, resx, resy });
+      const rs = exportScene(sc, sc.frame, { camera: isCam ? cam : undefined, view: v ?? undefined, resx, resy, dof: s?.dof ?? this.dof.checked });
       this.canvas.width = rs.width;
       this.canvas.height = rs.height;
+      this.spp0 = spp;
       this.info.textContent = `Rendering ${rs.width}×${rs.height}, ${(rs.pos.length / 9).toLocaleString()} triangles…`;
-      const job = (this.job = new RenderJob({ scene: rs, spp, maxDepth }, (p) => this.show(p, spp)));
-      job.done.then(() => { if (job.error) this.info.textContent = 'Render failed: ' + job.error; });
+      const req = { scene: rs, spp, maxDepth }, onP = (p: RenderProgress) => this.show(p);
+      const job = (this.job = startRender(engine, req, onP));
+      job.done.then((p) => {
+        if (p || this.job !== job || !job.error) return;
+        if (job instanceof RenderJob) return void (this.info.textContent = 'Render failed: ' + job.error);
+        this.app.status(`GPU render failed (${job.error}); rendering on the CPU`, 'warn');
+        this.job = new RenderJob(req, onP);
+      });
     } catch (e) {
       this.info.textContent = 'Render failed: ' + (e as Error).message;
     }
   }
 
-  private show(p: RenderProgress, spp: number): void {
+  private show(p: RenderProgress, again = false): void {
     this.last = p;
-    this.canvas.getContext('2d')!.putImageData(new ImageData(p.pixels as Uint8ClampedArray<ArrayBuffer>, p.width, p.height), 0, 0);
-    this.info.textContent = `${p.samples}/${spp} spp · ${(p.ms / 1000).toFixed(1)} s · ${p.width}×${p.height}${p.done ? ' · done' : ''}`;
+    const aov = this.aovSel.value as AovName, dn = this.denoise.checked && aov === 'beauty', now = performance.now();
+    // the denoiser costs ~100 ms per megapixel: refresh it at most once a second while rendering
+    const skip = dn && !p.done && !again && now - this.denoisedAt < 1000;
+    if (!skip) {
+      const px = p.frame && (aov !== 'beauty' || dn) ? develop(p.frame, aov, { denoise: dn }) : p.pixels;
+      if (dn) this.denoisedAt = performance.now();
+      this.canvas.getContext('2d')!.putImageData(new ImageData(px as Uint8ClampedArray<ArrayBuffer>, p.width, p.height), 0, 0);
+    }
+    const eng = this.job instanceof RenderJob ? 'CPU' : 'XPU';
+    this.info.textContent = `${eng} · ${p.samples}/${this.spp0} spp · ${(p.ms / 1000).toFixed(1)} s · ${p.width}×${p.height}${p.done ? ' · done' : ''}`;
   }
 
   private stop(): void {

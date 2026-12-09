@@ -195,7 +195,7 @@ defineSop({
   inputs: 4, minInputs: 1, inputLabels: ['Volumes', 'Input 2', 'Input 3', 'Input 4'],
   parms: [P.string('group', 'Volumes', '', { help: 'Volumes bound as @attributes (empty = all)' }), P.code('snippet', 'VEXpression', '@density *= 0.5 + 0.5 * sin(@P.x * 6);')],
   timeDependent: (p) => usesTime(p.snippet),
-  help: 'Runs a VEX-style snippet once per voxel of the first selected volume. Volumes are bound by name (@density, @temperature); vector volumes name.x/.y/.z appear as one vector (@vel). @P is the voxel center and @ix/@iy/@iz its index. Writing a new attribute (f@mask = ...) creates a volume on the same grid. Volumes on other grids are readable (resampled) but not written.',
+  help: 'Runs a VEX snippet once per voxel of the first selected volume. Volumes are bound by name (@density, @temperature); vector volumes name.x/.y/.z appear as one vector (@vel). @P is the voxel center and @ix/@iy/@iz its index. Writing a new attribute (f@mask = ...) creates a volume on the same grid. Volumes on other grids are readable (resampled) but not written.',
   cook(inputs, p, ctx) {
     const g = inputs[0].clone();
     const bound = g.volumes.filter((v) => nameMatch(v.name, p.group));
@@ -224,7 +224,7 @@ defineSop({
       for (let i = 0; i < n; i++) data[i * 3] = d[0][i], data[i * 3 + 1] = d[1][i], data[i * 3 + 2] = d[2][i];
       tmp.points[name] = { size: 3, data };
     }
-    runSnippet(tmp, 'point', p.snippet, 'stmt', ctx.frame, ctx.time, { inputs: [tmp, ...inputs.slice(1)], ch: (name) => ctx.parm(name), dt: 1 / ctx.fps });
+    runSnippet(tmp, 'point', p.snippet, 'stmt', ctx.frame, ctx.time, { inputs: [tmp, ...inputs.slice(1)], ch: (name) => ctx.parm(name), dt: 1 / ctx.fps, warn: (m) => ctx.warn(m) });
     if (tmp.numPoints !== n) throw new Error('Volume Wrangle cannot add or remove voxels');
     const write = (name: string, a: { size: number; data: any[] }, c: number) => {
       let v = g.volumes.find((x) => x.name === name);

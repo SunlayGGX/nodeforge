@@ -9,7 +9,7 @@ function setup(normals = false) {
   const s = new Scene();
   const net = s.obj.add('geo').net!;
   let src = net.add('box');
-  if (normals) { const nm = net.add('normal'); net.connect(src, nm, 0); src = nm; }
+  if (normals) { const nm = net.add('normal', { parms: { type: 'point' } }); net.connect(src, nm, 0); src = nm; }
   const av = net.add('attribvop');
   net.connect(src, av, 0);
   const vn = av.net!;

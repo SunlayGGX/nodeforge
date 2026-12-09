@@ -12,7 +12,7 @@ export class SpreadsheetPane {
   private app: App;
   private table: HTMLElement;
   private title: HTMLElement;
-  private cls: 'point' | 'prim' | 'detail' | 'volume' = 'point';
+  private cls: 'point' | 'vertex' | 'prim' | 'detail' | 'volume' = 'point';
   private filter = '';
   private off: (() => void)[] = [];
 
@@ -20,7 +20,7 @@ export class SpreadsheetPane {
     this.app = app;
     this.title = h('span', { className: 'ss-node' });
     const tabs = h('div', { className: 'ss-classes', role: 'tablist' });
-    for (const [c, label] of [['point', 'Points'], ['prim', 'Primitives'], ['detail', 'Detail'], ['volume', 'Volumes']] as const) {
+    for (const [c, label] of [['point', 'Points'], ['vertex', 'Vertices'], ['prim', 'Primitives'], ['detail', 'Detail'], ['volume', 'Volumes']] as const) {
       const b = h('button', { className: 'ss-cls' + (c === this.cls ? ' active' : ''), role: 'tab' }, label);
       b.addEventListener('click', () => { this.cls = c; tabs.querySelectorAll('.ss-cls').forEach((x) => x.classList.toggle('active', x === b)); this.render(); });
       tabs.append(b);
@@ -62,8 +62,11 @@ export class SpreadsheetPane {
     const cls = this.cls;
     const attrs = (Object.entries(geo.attribs(cls)) as [string, Attrib][]).filter(([k]) => !this.filter || k.toLowerCase().includes(this.filter));
     const n = geo.count(cls);
-    let head = `<th>${cls === 'point' ? 'ptnum' : 'primnum'}</th>`;
+    let head = `<th>${cls === 'point' ? 'ptnum' : cls === 'vertex' ? 'prim:vtx' : 'primnum'}</th>`;
     if (cls === 'prim') head += '<th>Type / Points</th>';
+    if (cls === 'vertex') head += '<th>Point</th>';
+    const vo = cls === 'vertex' ? geo.vertexOffsets() : null;
+    let vp = 0;
     for (const [k, a] of attrs) {
       const label = k.startsWith(GROUP_PREFIX) ? `<span class="grp">${esc(k.slice(GROUP_PREFIX.length))}</span>` : esc(k);
       for (let t = 0; t < a.size; t++) head += `<th>${a.size > 1 ? `${label}[${SUFFIX[t] ?? t}]` : label}</th>`;
@@ -71,9 +74,14 @@ export class SpreadsheetPane {
     const body: string[] = [];
     for (let i = 0; i < Math.min(n, MAX_ROWS); i++) {
       let r = `<td class="idx">${i}</td>`;
+      if (vo) {
+        while (vo[vp + 1] <= i) vp++;
+        r = `<td class="idx">${vp}:${i - vo[vp]}</td><td>${geo.prims[vp].pts[i - vo[vp]]}</td>`;
+      }
       if (cls === 'prim') {
         const p = geo.prims[i];
-        r += `<td class="l">${p.closed ? 'Poly' : 'Polyline'} ${p.pts.length > 8 ? p.pts.slice(0, 8).join(' ') + ' …' : p.pts.join(' ')}</td>`;
+        const kind = p.packed ? `Packed (${p.packed.geo.numPoints} pts, ${p.packed.geo.prims.length} prims)` : p.closed ? 'Poly' : 'Polyline';
+        r += `<td class="l">${kind} ${p.pts.length > 8 ? p.pts.slice(0, 8).join(' ') + ' …' : p.pts.join(' ')}</td>`;
       }
       for (const [, a] of attrs) for (let t = 0; t < a.size; t++) r += `<td>${fmt(a.data[i * a.size + t])}</td>`;
       body.push(`<tr>${r}</tr>`);

@@ -13,6 +13,8 @@ type SopDef = Parameters<typeof defineSop>[0];
 const sop = (d: SopDef) => defineSop({ icon: d.type, ...d });
 const CLS = ['point', 'prim'], CLS_L = ['Points', 'Primitives'];
 const CLS3 = [...CLS, 'detail'], CLS3_L = [...CLS_L, 'Detail'];
+const CLS4 = [...CLS3, 'vertex'], CLS4_L = [...CLS3_L, 'Vertices'];
+const GCLS = [...CLS, 'vertex'], GCLS_L = [...CLS_L, 'Vertices'];
 const MERGE = ['replace', 'union', 'intersect', 'subtract'], MERGE_L = ['Replace Existing', 'Union with Existing', 'Intersect with Existing', 'Subtract from Existing'];
 const usesTime = (s: string) => /@(Frame|Time)\b|\$F\b|\$T\b/.test(s);
 const gm = (g: Geometry, cls: AttribClass, pat: string, ctx: CookContext) => groupMask(g, cls, pat, ctx.frame, ctx.time);
@@ -78,6 +80,16 @@ function boundaryPoints(g: Geometry): boolean[] {
 function reversePrim(p: Prim) {
   p.pts = p.closed ? [p.pts[0], ...p.pts.slice(1).reverse()] : p.pts.reverse();
 }
+/** Reverses the masked prims and their vertex attributes in step. */
+function reversePrims(g: Geometry, mask: ArrayLike<boolean>) {
+  const off = g.vertexOffsets(), order: number[] = [];
+  g.prims.forEach((p, i) => {
+    const n = p.pts.length;
+    for (let k = 0; k < n; k++) order.push(off[i] + (!mask[i] ? k : p.closed ? (k ? n - k : 0) : n - 1 - k));
+    if (mask[i]) reversePrim(p);
+  });
+  for (const a of Object.values(g.vertexAttribs)) permute(a, order);
+}
 
 function permute(a: Attrib, order: number[]) {
   const out: any[] = [];
@@ -85,11 +97,29 @@ function permute(a: Attrib, order: number[]) {
   a.data = out;
 }
 
-type NewPrim = { pts: number[]; closed: boolean; src: number };
-/** Replaces all prims; each new prim copies the prim attributes of prim `src`. */
+/** Vertex source: a flat vertex of the old prims, or [a, b, t] = lerp of two of them. */
+type VSrc = number | [number, number, number];
+type NewPrim = { pts: number[]; closed: boolean; src: number; vs?: VSrc[] };
+/**
+ * Replaces all prims; each new prim copies the prim attributes of prim `src`. Vertex attributes come from `vs`, or
+ * from the vertex of prim `src` at the same point.
+ */
 function setPrims(g: Geometry, list: NewPrim[]) {
-  const order = list.map((p) => p.src);
+  const order = list.map((p) => p.src), off = g.vertexOffsets();
   for (const a of Object.values(g.primAttribs)) permute(a, order);
+  for (const a of Object.values(g.vertexAttribs)) {
+    const out: any[] = [];
+    for (const l of list)
+      l.pts.forEach((pt, k) => {
+        const s = l.vs?.[k] ?? off[l.src] + Math.max(0, g.prims[l.src].pts.indexOf(pt));
+        for (let t = 0; t < a.size; t++) {
+          if (typeof s === 'number') { out.push(a.data[s * a.size + t]); continue; }
+          const x = a.data[s[0] * a.size + t], y = a.data[s[1] * a.size + t];
+          out.push(a.type ? (s[2] < 0.5 ? x : y) : x + (y - x) * s[2]);
+        }
+      });
+    a.data = out;
+  }
   g.prims = list.map(({ pts, closed }) => ({ pts, closed }));
 }
 
@@ -106,11 +136,14 @@ function lerpPoint(g: Geometry, a: number, b: number, t: number): number {
 
 /** Removes repeated consecutive vertices; with `deldegen` drops polygons under 3 and polylines under 2 vertices. */
 function cleanPrims(g: Geometry, deldegen: boolean) {
-  for (const p of g.prims) {
-    const q = p.pts.filter((v, k, a) => k === 0 || v !== a[k - 1]);
-    while (p.closed && q.length > 1 && q[q.length - 1] === q[0]) q.pop();
-    p.pts = q;
-  }
+  const off = g.vertexOffsets(), keep: number[] = [];
+  g.prims.forEach((p, i) => {
+    const q = p.pts.map((_, k) => k).filter((k) => k === 0 || p.pts[k] !== p.pts[k - 1]);
+    while (p.closed && q.length > 1 && p.pts[q[q.length - 1]] === p.pts[q[0]]) q.pop();
+    for (const k of q) keep.push(off[i] + k);
+    p.pts = q.map((k) => p.pts[k]);
+  });
+  for (const a of Object.values(g.vertexAttribs)) permute(a, keep);
   if (deldegen) g.keepPrimsOnly(g.prims.map((p) => p.pts.length >= (p.closed ? 3 : 2)));
 }
 
@@ -132,7 +165,7 @@ function fuse(g: Geometry, mask: boolean[], tol: number, deldegen: boolean): Geo
 
 /** Flips polygons so neighbours across shared edges have consistent winding (flood fill from each piece's first prim). */
 function orientPolys(g: Geometry) {
-  const edges = new Map<string, number[]>();
+  const edges = new Map<string, number[]>(), flip = g.prims.map(() => false), before = g.prims.map((p) => p.pts.slice());
   g.prims.forEach((p, i) => p.closed && p.pts.forEach((a, k) => { const key = edgeKey(a, p.pts[(k + 1) % p.pts.length]); const l = edges.get(key); l ? l.push(i) : edges.set(key, [i]); }));
   const done = g.prims.map((p) => !p.closed);
   for (let s = 0; s < g.prims.length; s++) {
@@ -147,12 +180,13 @@ function orientPolys(g: Geometry) {
           if (done[j]) continue;
           done[j] = true;
           const q = g.prims[j].pts;
-          if (q[(q.indexOf(a) + 1) % q.length] === b) reversePrim(g.prims[j]);
+          if (q[(q.indexOf(a) + 1) % q.length] === b) reversePrim(g.prims[j]), (flip[j] = true);
           stack.push(j);
         }
       });
     }
   }
+  if (flip.some(Boolean)) g.prims.forEach((p, i) => (p.pts = before[i])), reversePrims(g, flip);
 }
 
 /** Ear-clipping triangulation of a planar polygon (handles concave), in the plane of normal n. */
@@ -218,6 +252,26 @@ function components(g: Geometry, cls: AttribClass): number[] {
   return out.map((c) => (c < 0 ? next++ : c));
 }
 
+/** For each element of class `to`, the elements of class `from` that map onto it (point/prim/vertex). */
+function classLists(g: Geometry, from: AttribClass, to: AttribClass): number[][] {
+  const off = g.vertexOffsets(), vPt = g.prims.flatMap((p) => p.pts), vPrim = g.prims.flatMap((p, i) => p.pts.map(() => i));
+  if (to === 'vertex') return (from === 'point' ? vPt : vPrim).map((i) => [i]);
+  if (from === 'vertex') {
+    if (to === 'prim') return g.prims.map((_, i) => Array.from({ length: off[i + 1] - off[i] }, (_, k) => off[i] + k));
+    const l: number[][] = Array.from({ length: g.numPoints }, () => []);
+    vPt.forEach((pt, v) => l[pt].push(v));
+    return l;
+  }
+  return from === 'point' ? g.prims.map((pr) => pr.pts) : pointPrims(g);
+}
+
+/** Clone with a vertex P (copied from the points) so vertex expressions can use @P. */
+function withVertexP(g: Geometry): Geometry {
+  const c = g.clone(), a = c.addAttrib('vertex', 'P', 3);
+  g.prims.flatMap((p) => p.pts).forEach((pt, v) => { for (let k = 0; k < 3; k++) a.data[v * 3 + k] = g.P[pt * 3 + k]; });
+  return c;
+}
+
 function writeGroup(g: Geometry, cls: AttribClass, name: string, sel: boolean[], op: string) {
   if (!name) throw new Error('Group name is empty');
   const old = g.group(cls, name) ?? new Array<boolean>(sel.length).fill(false);
@@ -232,7 +286,7 @@ const hide = (name: string, ...vals: any[]) => ({ hideWhen: (p: Record<string, a
 sop({
   type: 'groupcreate', label: 'Group Create', category: 'Group', inputs: 1, minInputs: 1,
   parms: [
-    P.string('groupname', 'Group Name', 'group1'), P.menu('grouptype', 'Group Type', ['prim', 'point'], { menuLabels: ['Primitives', 'Points'] }),
+    P.string('groupname', 'Group Name', 'group1'), P.menu('grouptype', 'Group Type', ['prim', 'point', 'vertex'], { menuLabels: ['Primitives', 'Points', 'Vertices'] }),
     P.menu('mergeop', 'Initial Merge', MERGE, { menuLabels: MERGE_L }),
     P.toggle('groupbase', 'Enable Base Group', true, { folder: 'Base Group' }), P.string('basegroup', 'Base Group', '', { folder: 'Base Group', ...hide('groupbase', true) }),
     P.toggle('groupbounding', 'Keep in Bounding Regions', false, { folder: 'Keep in Bounding Regions' }),
@@ -250,14 +304,15 @@ sop({
     const and = (m: boolean[]) => (sel = sel.map((v, i) => v && m[i]));
     if (p.groupbounding) {
       const inBox = Array.from({ length: g.numPoints }, (_, i) => [0, 1, 2].every((k) => Math.abs(g.P[i * 3 + k] - p.t[k]) <= Math.abs(p.size[k]) / 2 + 1e-9));
-      and(cls === 'point' ? inBox : primsOfPoints(g, inBox, p.includenotwhollycontained));
+      and(cls === 'point' ? inBox : cls === 'vertex' ? g.prims.flatMap((pr) => pr.pts.map((pt) => inBox[pt])) : primsOfPoints(g, inBox, p.includenotwhollycontained));
     }
     if (p.groupnormal) {
       const d = dir3(p.dir), c = Math.cos((p.angle * Math.PI) / 180) - 1e-9, v = new Vector3();
-      const N = cls === 'point' ? (g.points.N?.size === 3 ? g.points.N.data : g.computePointNormals()) : null;
-      and(Array.from({ length: n }, (_, i) => (N ? v.fromArray(N, i * 3) : g.primNormal(i, v)).normalize().dot(d) >= c));
+      const N = cls === 'point' ? (g.points.N?.size === 3 ? g.points.N.data : g.computePointNormals()) : cls === 'vertex' && g.vertexAttribs.N?.size === 3 ? g.vertexAttribs.N.data : null;
+      const prim = cls === 'vertex' ? g.prims.flatMap((pr, i) => pr.pts.map(() => i)) : null;
+      and(Array.from({ length: n }, (_, i) => (N ? v.fromArray(N, i * 3) : g.primNormal(prim ? prim[i] : i, v)).normalize().dot(d) >= c));
     }
-    if (p.groupexpr && String(p.expr).trim()) and(runSnippet(g.clone(), cls, p.expr, 'expr', ctx.frame, ctx.time));
+    if (p.groupexpr && String(p.expr).trim()) and(runSnippet(cls === 'vertex' ? withVertexP(g) : g.clone(), cls, p.expr, 'expr', ctx.frame, ctx.time));
     writeGroup(g, cls, p.groupname, sel, p.mergeop);
     return g;
   },
@@ -265,12 +320,12 @@ sop({
 
 sop({
   type: 'groupexpression', label: 'Group Expression', category: 'Group', inputs: 1, minInputs: 1,
-  parms: [P.menu('grouptype', 'Group Type', ['point', 'prim'], { menuLabels: CLS_L }), P.group({ help: 'Only these elements are tested' }), P.string('groupname', 'Group Name', 'group1'), P.code('snippet', 'VEXpression', '@P.y > 0'), P.menu('mergeop', 'Merge Op', MERGE, { menuLabels: MERGE_L })],
+  parms: [P.menu('grouptype', 'Group Type', GCLS, { menuLabels: GCLS_L }), P.group({ help: 'Only these elements are tested' }), P.string('groupname', 'Group Name', 'group1'), P.code('snippet', 'VEXpression', '@P.y > 0'), P.menu('mergeop', 'Merge Op', MERGE, { menuLabels: MERGE_L })],
   timeDependent: (p) => usesTime(p.snippet),
   help: 'Builds a group from a VEX-style boolean expression evaluated per point or primitive (e.g. @P.y > 0, @ptnum % 2 == 0, @Cd.r > 0.5). For primitives @P is the centroid. The result is merged with an existing group of the same name using the merge operation.',
   cook([src], p, ctx) {
     const g = src.clone(), cls: AttribClass = p.grouptype, base = gm(g, cls, p.group, ctx);
-    const m = runSnippet(g.clone(), cls, p.snippet, 'expr', ctx.frame, ctx.time);
+    const m = runSnippet(cls === 'vertex' ? withVertexP(g) : g.clone(), cls, p.snippet, 'expr', ctx.frame, ctx.time);
     writeGroup(g, cls, p.groupname, m.map((v, i) => v && base[i]), p.mergeop);
     return g;
   },
@@ -280,19 +335,18 @@ sop({
   type: 'grouppromote', label: 'Group Promote', category: 'Group', inputs: 1, minInputs: 1,
   parms: [
     P.string('group', 'Group', '', { help: 'Group names to convert (wildcards allowed; empty = all)' }),
-    P.menu('fromtype', 'Convert From', ['point', 'prim'], { menuLabels: CLS_L }), P.menu('totype', 'Convert To', ['prim', 'point'], { menuLabels: ['Primitives', 'Points'] }),
+    P.menu('fromtype', 'Convert From', GCLS, { menuLabels: GCLS_L }), P.menu('totype', 'Convert To', ['prim', 'point', 'vertex'], { menuLabels: ['Primitives', 'Points', 'Vertices'] }),
     P.toggle('newname', 'Rename', false), P.string('toname', 'New Name', 'group1', hide('newname', true)),
     P.toggle('preserve', 'Keep Original Group', false), P.toggle('onlyfull', 'Include Only Elements Entirely Contained in Original Group', false),
   ],
-  help: 'Converts point groups to primitive groups or back. A primitive joins when any of its points is in the group (all of them with "entirely contained"); a point joins when it belongs to any grouped primitive (only grouped primitives with "entirely contained"). The original group is removed unless kept.',
+  help: 'Converts groups between points, primitives and vertices (a vertex maps to its point and its primitive). A primitive joins when any of its points is in the group (all of them with "entirely contained"); a point joins when it belongs to any grouped primitive (only grouped primitives with "entirely contained"). The original group is removed unless kept.',
   cook([src], p) {
     const g = src.clone(), from: AttribClass = p.fromtype, to: AttribClass = p.totype;
     if (from === to) return g;
-    const names = g.groupNames(from).filter(namePattern(p.group || '*', false));
-    const inc = from === 'prim' ? pointPrims(g) : [];
+    const names = g.groupNames(from).filter(namePattern(p.group || '*', false)), lists = classLists(g, from, to);
     for (const name of names) {
       const sel = g.group(from, name)!;
-      const out = from === 'point' ? primsOfPoints(g, sel, !p.onlyfull) : p.onlyfull ? inc.map((l) => l.length > 0 && l.every((i) => sel[i])) : pointsOfPrims(g, sel);
+      const out = lists.map((l) => (p.onlyfull ? l.length > 0 && l.every((i) => sel[i]) : l.some((i) => sel[i])));
       if (!p.preserve) g.deleteGroup(from, name);
       g.setGroup(to, p.newname && p.toname && names.length === 1 ? p.toname : name, out);
     }
@@ -302,11 +356,11 @@ sop({
 
 sop({
   type: 'groupdelete', label: 'Group Delete', category: 'Group', inputs: 1, minInputs: 1,
-  parms: [P.menu('grouptype', 'Group Type', ['guess', 'point', 'prim'], { menuLabels: ['Guess from Group', 'Points', 'Primitives'] }), P.string('group', 'Group', '', { help: 'Group names to delete: wildcards (piece*) and ^name exclusions allowed' })],
+  parms: [P.menu('grouptype', 'Group Type', ['guess', 'point', 'prim', 'vertex'], { menuLabels: ['Guess from Group', 'Points', 'Primitives', 'Vertices'] }), P.string('group', 'Group', '', { help: 'Group names to delete: wildcards (piece*) and ^name exclusions allowed' })],
   help: 'Deletes groups (not the elements in them) whose names match the pattern, e.g. "*", "piece* ^piece0". Guess deletes matching point and primitive groups.',
   cook([src], p) {
     const g = src.clone(), match = namePattern(p.group, false);
-    for (const cls of (p.grouptype === 'guess' ? CLS : [p.grouptype]) as AttribClass[]) for (const n of g.groupNames(cls)) if (match(n)) g.deleteGroup(cls, n);
+    for (const cls of (p.grouptype === 'guess' ? GCLS : [p.grouptype]) as AttribClass[]) for (const n of g.groupNames(cls)) if (match(n)) g.deleteGroup(cls, n);
     return g;
   },
 });
@@ -316,11 +370,11 @@ sop({
 sop({
   type: 'attribcreate', label: 'Attribute Create', category: 'Attribute', inputs: 1, minInputs: 1,
   parms: [
-    P.group(), P.string('name', 'Name', 'attribute1'), P.menu('class', 'Class', CLS3, { menuLabels: CLS3_L }),
+    P.group(), P.string('name', 'Name', 'attribute1'), P.menu('class', 'Class', CLS4, { menuLabels: CLS4_L }),
     P.menu('type', 'Type', ['float', 'int', 'vector', 'string'], { menuLabels: ['Float', 'Integer', 'Vector', 'String'] }),
     P.int('size', 'Size', 1, { min: 1, max: 4, ...hide('type', 'float', 'int') }), P.vec4('value', 'Value', [0, 0, 0, 0], { hideWhen: (p) => p.type === 'string' }), P.string('string', 'String', '', hide('type', 'string')),
   ],
-  help: 'Creates (or overwrites) a point, primitive or detail attribute and sets it to a value on the grouped elements. Elements outside the group keep their existing value, or 0 / empty for a new attribute. Vectors have 3 components; floats and integers 1 to 4.',
+  help: 'Creates (or overwrites) a point, primitive, vertex or detail attribute and sets it to a value on the grouped elements. Elements outside the group keep their existing value, or 0 / empty for a new attribute. Vectors have 3 components; floats and integers 1 to 4.',
   cook([src], p, ctx) {
     const g = src.clone(), name = String(p.name).trim();
     if (!name) throw new Error('Attribute name is empty');
@@ -337,11 +391,11 @@ sop({
 
 sop({
   type: 'attribdelete', label: 'Attribute Delete', category: 'Attribute', inputs: 1, minInputs: 1,
-  parms: [P.string('ptdel', 'Point Attributes', ''), P.string('primdel', 'Primitive Attributes', ''), P.string('dtldel', 'Detail Attributes', ''), P.toggle('negate', 'Delete Non Selected', false)],
-  help: 'Deletes attributes by name pattern per class (space separated, wildcards, ^name to exclude, e.g. "* ^Cd"). P can never be deleted and groups are not attributes. With Delete Non Selected, every attribute of a class with a non-empty pattern except the matching ones is deleted.',
+  parms: [P.string('ptdel', 'Point Attributes', ''), P.string('vtxdel', 'Vertex Attributes', ''), P.string('primdel', 'Primitive Attributes', ''), P.string('dtldel', 'Detail Attributes', ''), P.toggle('negate', 'Delete Non Selected', false)],
+  help: 'Deletes point, vertex, primitive or detail attributes by name pattern per class (space separated, wildcards, ^name to exclude, e.g. "* ^Cd"). P can never be deleted and groups are not attributes. With Delete Non Selected, every attribute of a class with a non-empty pattern except the matching ones is deleted.',
   cook([src], p) {
     const g = src.clone();
-    for (const [set, pat] of [[g.points, p.ptdel], [g.primAttribs, p.primdel], [g.detail, p.dtldel]] as [Record<string, unknown>, string][]) {
+    for (const [set, pat] of [[g.points, p.ptdel], [g.vertexAttribs, p.vtxdel], [g.primAttribs, p.primdel], [g.detail, p.dtldel]] as [Record<string, unknown>, string][]) {
       if (!String(pat).trim()) continue;
       const m = namePattern(pat);
       for (const k of Object.keys(set)) if (!(set === g.points && k === 'P') && !k.startsWith(GROUP_PREFIX) && m(k) !== p.negate) delete set[k];
@@ -352,7 +406,7 @@ sop({
 
 sop({
   type: 'attribrename', label: 'Attribute Rename', category: 'Attribute', inputs: 1, minInputs: 1,
-  parms: [P.menu('class', 'Class', CLS3, { menuLabels: CLS3_L }), P.string('oldname', 'Original Name', 'Cd', { help: 'Space-separated names; paired with New Name by position' }), P.string('newname', 'New Name', 'Color')],
+  parms: [P.menu('class', 'Class', CLS4, { menuLabels: CLS4_L }), P.string('oldname', 'Original Name', 'Cd', { help: 'Space-separated names; paired with New Name by position' }), P.string('newname', 'New Name', 'Color')],
   help: 'Renames attributes of one class. Several names can be renamed at once by listing them in the same order in both fields. An existing attribute with the new name is replaced. P cannot be renamed.',
   cook([src], p, ctx) {
     const g = src.clone(), set: Record<string, any> = p.class === 'detail' ? g.detail : g.attribs(p.class);
@@ -374,12 +428,12 @@ const agg = (v: any[], m: string) =>
 sop({
   type: 'attribpromote', label: 'Attribute Promote', category: 'Attribute', inputs: 1, minInputs: 1,
   parms: [
-    P.string('inname', 'Original Name', 'Cd', { help: 'Attribute names; wildcards allowed' }), P.menu('inclass', 'Original Class', CLS3, { menuLabels: CLS3_L }),
-    P.menu('outclass', 'New Class', CLS3, { menuLabels: CLS3_L, default: 'prim' }),
+    P.string('inname', 'Original Name', 'Cd', { help: 'Attribute names; wildcards allowed' }), P.menu('inclass', 'Original Class', CLS4, { menuLabels: CLS4_L }),
+    P.menu('outclass', 'New Class', CLS4, { menuLabels: CLS4_L, default: 'prim' }),
     P.menu('method', 'Promotion Method', ['mean', 'min', 'max', 'sum', 'first', 'last'], { menuLabels: ['Average', 'Minimum', 'Maximum', 'Sum', 'First Match', 'Last Match'] }),
     P.toggle('useoutname', 'Change New Name', false), P.string('outname', 'New Name', '', hide('useoutname', true)), P.toggle('deletein', 'Delete Original', true),
   ],
-  help: 'Moves attributes between classes. Point to primitive combines the points of each primitive, primitive to point combines the primitives sharing each point, and anything to detail combines all elements, using the promotion method (average, min, max, sum, first, last; strings use first/last). Detail values are copied to every element.',
+  help: 'Moves attributes between classes. Point to primitive combines the points of each primitive, primitive to point combines the primitives sharing each point, vertex to point/primitive combines the vertices of each point/primitive, point/primitive to vertex copies the value onto each vertex, and anything to detail combines all elements, using the promotion method (average, min, max, sum, first, last; strings use first/last). Detail values are copied to every element.',
   cook([src], p, ctx) {
     const g = src.clone(), from: string = p.inclass, to: string = p.outclass;
     if (from === to) return g;
@@ -387,7 +441,7 @@ sop({
     const names = Object.keys(set).filter((k) => !k.startsWith(GROUP_PREFIX) && namePattern(p.inname)(k));
     if (!names.length) ctx.warn(`No ${from} attribute matches "${p.inname}"`);
     const all = (cls: string) => [Array.from({ length: g.count(cls as AttribClass) }, (_, i) => i)];
-    const lists = to === 'detail' ? all(from) : from === 'point' ? g.prims.map((pr) => pr.pts) : from === 'prim' ? pointPrims(g) : [];
+    const lists = to === 'detail' ? all(from) : from === 'detail' ? [] : classLists(g, from as AttribClass, to as AttribClass);
     for (const name of names) {
       const out = p.useoutname && p.outname && names.length === 1 ? p.outname : name;
       if (from === 'detail') {
@@ -634,8 +688,8 @@ sop({
   type: 'reverse', label: 'Reverse', category: 'Polygon', inputs: 1, minInputs: 1, parms: [P.group()],
   help: 'Reverses the vertex order (winding) of primitives, flipping which side faces front. Polygons keep their first vertex, like Houdini.',
   cook([src], p, ctx) {
-    const g = src.clone(), m = gm(g, 'prim', p.group, ctx);
-    g.prims.forEach((pr, i) => m[i] && reversePrim(pr));
+    const g = src.clone();
+    reversePrims(g, gm(g, 'prim', p.group, ctx));
     return g;
   },
 });
@@ -690,7 +744,7 @@ sop({
     const n = dir3(p.dir), o = v3(p.origin).addScaledVector(n, p.dist), d = 2 * o.dot(n), v = new Vector3();
     const m = new Matrix4().set(1 - 2 * n.x * n.x, -2 * n.x * n.y, -2 * n.x * n.z, d * n.x, -2 * n.y * n.x, 1 - 2 * n.y * n.y, -2 * n.y * n.z, d * n.y, -2 * n.z * n.x, -2 * n.z * n.y, 1 - 2 * n.z * n.z, d * n.z, 0, 0, 0, 1);
     const copy = src.clone().transform(m);
-    if (p.reverse) copy.prims.forEach(reversePrim);
+    if (p.reverse) reversePrims(copy, copy.prims.map(() => true));
     if (p.group) copy.keepPrimsOnly(gm(src, 'prim', p.group, ctx));
     if (p.createGroup && p.newg) copy.setGroup('prim', p.newg, copy.prims.map(() => true));
     const g = p.keepOriginal ? src.clone() : new Geometry(), n0 = g.numPoints, used = usedPoints(copy);
@@ -852,7 +906,7 @@ sop({
   cook([src], p, ctx) {
     const g = src.clone(), n = dir3(p.dir), off = v3(p.origin).dot(n) + p.dist, n0 = g.numPoints, before = usedPoints(g);
     const D = Array.from({ length: n0 }, (_, i) => g.P[i * 3] * n.x + g.P[i * 3 + 1] * n.y + g.P[i * 3 + 2] * n.z - off);
-    const sel = gm(g, 'prim', p.group, ctx), sides = p.clipop === 'above' ? [1] : p.clipop === 'below' ? [-1] : [1, -1], cuts = new Map<string, number>();
+    const sel = gm(g, 'prim', p.group, ctx), sides = p.clipop === 'above' ? [1] : p.clipop === 'below' ? [-1] : [1, -1], cuts = new Map<string, number>(), voff = g.vertexOffsets();
     const cut = (a: number, b: number) => {
       const [lo, hi] = a < b ? [a, b] : [b, a], k = lo + ',' + hi;
       let c = cuts.get(k);
@@ -862,18 +916,18 @@ sop({
     const list: (NewPrim & { side: number })[] = [];
     g.prims.forEach((pr, i) => {
       if (!sel[i]) return void list.push({ ...pr, src: i, side: 0 });
-      const m = pr.pts.length;
+      const m = pr.pts.length, o = voff[i];
       for (const s of sides) {
-        const runs: number[][] = [];
-        let cur: number[] = [];
+        const runs: [number[], VSrc[]][] = [];
+        let cur: number[] = [], cv: VSrc[] = [];
         for (let k = 0; k < m; k++) {
-          const a = pr.pts[k], b = pr.pts[(k + 1) % m];
-          if (s * D[a] >= 0) cur.push(a);
-          else if (!pr.closed && cur.length) runs.push(cur), (cur = []);
-          if ((pr.closed || k < m - 1) && D[a] * D[b] < 0) cur.push(cut(a, b));
+          const k1 = (k + 1) % m, a = pr.pts[k], b = pr.pts[k1];
+          if (s * D[a] >= 0) cur.push(a), cv.push(o + k);
+          else if (!pr.closed && cur.length) runs.push([cur, cv]), (cur = []), (cv = []);
+          if ((pr.closed || k < m - 1) && D[a] * D[b] < 0) cur.push(cut(a, b)), cv.push([o + k, o + k1, D[a] / (D[a] - D[b])]);
         }
-        if (cur.length) runs.push(cur);
-        for (const r of runs) if (r.length >= (pr.closed ? 3 : 2)) list.push({ pts: r, closed: pr.closed, src: i, side: s });
+        if (cur.length) runs.push([cur, cv]);
+        for (const [r, vs] of runs) if (r.length >= (pr.closed ? 3 : 2)) list.push({ pts: r, closed: pr.closed, src: i, side: s, vs });
       }
     });
     setPrims(g, list);

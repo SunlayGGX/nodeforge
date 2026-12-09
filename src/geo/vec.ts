@@ -139,6 +139,19 @@ export function withPrims(src: Geometry, prims: { pts: number[]; closed?: boolea
     for (const p of prims) for (let t = 0; t < a.size; t++) data.push(p.from >= 0 ? a.data[p.from * a.size + t] : a.type === 'string' ? '' : 0);
     g.primAttribs[k] = { ...a, data };
   }
+  // a vertex keeps its value when its point is still in the source prim; new vertices get zero
+  const vo = src.vertexOffsets();
+  for (const [k, a] of Object.entries(src.vertexAttribs)) {
+    const data: any[] = [];
+    for (const p of prims) {
+      const sp = p.from >= 0 ? src.prims[p.from].pts : [];
+      for (const pt of p.pts) {
+        const j = sp.indexOf(pt);
+        for (let t = 0; t < a.size; t++) data.push(j >= 0 ? a.data[(vo[p.from] + j) * a.size + t] : a.type === 'string' ? '' : 0);
+      }
+    }
+    g.vertexAttribs[k] = { ...a, data };
+  }
   return g.keepPrims(g.prims.map(() => true));
 }
 

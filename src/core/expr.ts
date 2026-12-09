@@ -1,15 +1,11 @@
-import { ImprovedNoise } from 'three/examples/jsm/math/ImprovedNoise.js';
 import { GROUP_PREFIX, type AttribClass, type Geometry } from './geometry.ts';
 import { PointIndex } from './spatial.ts';
+import { runVex } from '../vex/run.ts';
+import { VexError } from '../vex/parse.ts';
+import { curlNoise, noise3, rand } from '../vex/noise.ts';
 
+export { curlNoise, noise3, rand };
 type Vec = ArrayLike<number>;
-const perlin = new ImprovedNoise();
-
-/** Deterministic hash in [0,1), like Houdini's rand(seed). */
-export function rand(seed: number): number {
-  const s = Math.sin(seed * 12.9898 + 78.233) * 43758.5453;
-  return s - Math.floor(s);
-}
 
 /** Seeded sequence generator (mulberry32). */
 export function rng(seed: number): () => number {
@@ -20,20 +16,6 @@ export function rng(seed: number): () => number {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
-}
-
-/** Perlin noise, roughly in [-1, 1]. */
-export function noise3(x: number, y: number, z: number): number {
-  return perlin.noise(x, y, z);
-}
-
-/** Curl of a Perlin potential field: divergence-free vector noise. */
-export function curlNoise(x: number, y: number, z: number): number[] {
-  const e = 1e-3;
-  const pot = (a: number, b: number, c: number) => [noise3(a, b, c), noise3(a + 31.4, b + 47.2, c + 12.9), noise3(a - 19.1, b + 8.3, c - 33.7)];
-  const dx = [pot(x + e, y, z), pot(x - e, y, z)], dy = [pot(x, y + e, z), pot(x, y - e, z)], dz = [pot(x, y, z + e), pot(x, y, z - e)];
-  const d = (p: number[][], k: number) => (p[0][k] - p[1][k]) / (2 * e);
-  return [d(dy, 2) - d(dz, 1), d(dz, 0) - d(dx, 2), d(dx, 1) - d(dy, 0)];
 }
 
 const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
@@ -114,7 +96,8 @@ export function evalExpr(src: string, vars: Record<string, unknown>, fns: Record
 }
 
 // ------------------------------------------------------------------------------- wrangle snippets
-// VEX-flavoured JavaScript. `@name` reads/writes the current element's attribute.
+// Snippets are VEX (src/vex). Old JavaScript-flavoured snippets (`const t = ...`, `=>`) fall back to the legacy runtime below.
+// shortcut: legacy JS wrangle path kept verbatim for old scenes, delete once saved scenes are migrated to VEX
 
 const SPECIAL: Record<string, string> = {
   ptnum: '$i', primnum: '$i', elemnum: '$i', numpt: '$n', numprim: '$n', numelem: '$n', Frame: '$F', Time: '$T', TimeInc: '$dt',
@@ -158,16 +141,35 @@ export type SnippetOptions = {
   /** ch("parm") lookup for the wrangle node's own (spare) parameters. */
   ch?: (name: string) => any;
   dt?: number;
+  /** Receives warning() messages (e.g. ctx.warn); defaults to console.warn. */
+  warn?: (msg: string) => void;
 };
 
+const LOOKS_JS = /\b(?:let|const|var)\s+[A-Za-z_$][\w$]*\s*=|=>|\bfunction\s*\w*\s*\(|===|!==|\bMath\.|\.(?:length|push|map|forEach)\b|\bnew\s+[A-Z]|\b(?:true|false|null|undefined)\b/;
+
 /**
- * Runs `code` once per point / prim of `geo` (in place), or once for 'detail'.
- * mode 'stmt': statements; attributes referenced with a type prefix or known name are created.
- * mode 'expr': a boolean expression; returns one result per element.
+ * Runs VEX `code` once per point / prim / vertex of `geo` (in place), or once for 'detail'.
+ * mode 'stmt': statements; referenced @attributes are created (type from prefix, known name or existing attribute).
+ * mode 'expr': the value of the last expression statement decides each element (returns one result per element).
  * For prims, `@P` is the prim centroid (read-only). Geometry creation/removal (addpoint, removeprim …)
- * is applied after the loop, like VEX.
+ * is applied after the loop, like VEX. Parse/type errors throw with line:col.
  */
 export function runSnippet(geo: Geometry, cls: AttribClass | 'detail', code: string, mode: 'stmt' | 'expr', F: number, T: number, opts: SnippetOptions = {}): boolean[] {
+  try {
+    return runVex(geo, cls, code, mode, F, T, opts);
+  } catch (e) {
+    if (!(e instanceof VexError) || !LOOKS_JS.test(code)) throw e;
+    try {
+      compileSnippet(code, mode);
+    } catch {
+      throw e; // not valid JS either: the VEX error is the useful one
+    }
+    if (cls === 'vertex') throw e;
+    return runLegacy(geo, cls, code, mode, F, T, opts);
+  }
+}
+
+function runLegacy(geo: Geometry, cls: 'point' | 'prim' | 'detail', code: string, mode: 'stmt' | 'expr', F: number, T: number, opts: SnippetOptions): boolean[] {
   const { fn, refs } = compileSnippet(code, mode);
   const inputs = opts.inputs?.length ? opts.inputs : [geo];
   const S = Object.create(scope);

@@ -9,8 +9,8 @@ type Parms = Record<string, Record<string, ParmValue>>; // node path -> parm -> 
 type Take = { name: string; overrides: Parms };
 type TakeState = { takes: Take[]; active: number; base: Parms | null }; // active -1 = Main (no overrides)
 
-// shortcut: takes live in memory per Scene object (not saved in the scene file); move into SceneJSON when takes leave "experimental".
-const store = new WeakMap<Scene, TakeState>();
+// takes are saved with the scene (scene.extras.takes), so they must stay plain JSON
+const takesOf = (scene: Scene): TakeState => ((scene.extras.takes as TakeState | undefined) ??= { takes: [], active: -1, base: null });
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 /**
@@ -33,7 +33,7 @@ class TakeList {
       h('button', { onclick: () => this.rename() }, 'Rename…'),
       h('button', { onclick: () => this.remove() }, 'Delete'),
       h('span', { className: 'grow' }),
-      h('span', { className: 'sp-exp', title: 'Simplified takes: parameter overrides only, kept in memory' }, 'experimental')), this.list, this.detail);
+      h('span', { className: 'sp-exp', title: 'Simplified takes: parameter overrides only, saved with the scene' }, 'experimental')), this.list, this.detail);
     this.list.addEventListener('click', (e) => {
       const i = (e.target as HTMLElement).closest<HTMLElement>('.tk-row')?.dataset.i;
       if (i !== undefined) this.switchTo(+i);
@@ -47,9 +47,7 @@ class TakeList {
   }
 
   private get st(): TakeState {
-    let s = store.get(this.app.scene);
-    if (!s) store.set(this.app.scene, (s = { takes: [], active: -1, base: null }));
-    return s;
+    return takesOf(this.app.scene);
   }
 
   private snapshot(): Parms {

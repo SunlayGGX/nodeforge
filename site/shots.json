@@ -1,0 +1,9 @@
+[
+  { "file": "crowd.png", "caption": "Crowd: 60 skinned agents walking, running and idling around obstacles on a terrain." },
+  { "file": "solaris.png", "caption": "Solaris desktop: a USD-style stage with a scene graph tree, materials, lights and a camera." },
+  { "file": "character.png", "caption": "KineFX-style rigging: capture, rig pose and two-bone IK on a procedural character." },
+  { "file": "terrain.png", "caption": "Heightfields: noise, hydraulic erosion, a slope mask (red) and trees scattered by mask." },
+  { "file": "nurbs.png", "caption": "NURBS and Bezier surfaces drawn from their control hulls, fit and skin operators." },
+  { "file": "uv.png", "caption": "UV flatten and layout with the UV View pane." },
+  { "file": "mpm.png", "caption": "MPM snow: a snowball hits the ground and breaks apart." }
+]

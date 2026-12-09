@@ -53,7 +53,7 @@ export class HelpPane {
         <li><b>Enter</b>/<b>I</b>: dive into a node, <b>U</b>: go up. Middle-click a node for info.</li>
         <li>Flags: left side bypass (yellow) and lock (red); right side template (pink) and display (blue).</li>
         <li>Number fields take expressions: <code>$F</code>, <code>$T</code>, <code>ch("../box1/sizex")</code>, <code>point("../grid1", 0, "P", 1)</code>. Alt+click a label to set a keyframe.</li>
-        <li>Wrangles use <code>@attribute</code> syntax with JavaScript expressions.</li></ul>`;
+        <li>Wrangles run VEX: <code>@attribute</code> bindings, typed variables, vectors and matrices. Help › VEX Functions lists the built-ins.</li></ul>`;
       this.renderList();
       return;
     }

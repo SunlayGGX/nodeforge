@@ -14,7 +14,7 @@ export type ShelfTool = {
 
 export const SHELF_SETS: string[][] = [
   ['Create', 'Modify', 'Model', 'Polygon', 'Deform', 'Texture', 'Rigging', 'Characters', 'Constraints', 'Hair Utils', 'Guide Process', 'Terrain FX', 'Simple FX', 'Cloud FX', 'Volume'],
-  ['Lights and Cameras', 'Collisions', 'Particles', 'Grains', 'Vellum', 'Rigid Bodies', 'Particle Fluids', 'Viscous Fluids', 'Oceans', 'Pyro FX', 'FEM', 'Wires', 'Crowds', 'Drive Simulation'],
+  ['Lights and Cameras', 'Solaris', 'Collisions', 'Particles', 'Grains', 'Vellum', 'Rigid Bodies', 'Particle Fluids', 'MPM', 'Viscous Fluids', 'Oceans', 'Pyro FX', 'FEM', 'Wires', 'Crowds', 'Drive Simulation'],
 ];
 
 export const shelfTools: ShelfTool[] = [];

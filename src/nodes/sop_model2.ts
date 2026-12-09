@@ -5,6 +5,7 @@ import { groupMask } from '../core/groups.ts';
 import { registerIcon } from '../ui/icons.ts';
 import { appendToObject, createSop, registerShelfTool } from '../ui/shelf_registry.ts';
 import { copyPoint } from './sop_core.ts';
+import { splineToPoly } from '../geo2/spline.ts';
 import { type V3, add, bboxDiag, cross, dist, dot, fixTJunctions, len, lerpPoint, madd, mul, newell, norm, perp, rotate, soupToGeometry, sub, triangulate, v3, withPrims } from '../geo/vec.ts';
 import { cpoly, csg, type CPoly, type CsgOp } from '../geo/csg.ts';
 import { convexHull, mergeCoplanar } from '../geo/hull.ts';
@@ -166,7 +167,8 @@ defineSop({
     P.toggle('docurveuattr', 'Curve U Attribute', false), P.string('curveuattr', 'Curve U Name', 'curveu', { hideWhen: (p) => !p.docurveuattr }),
   ],
   help: 'Rebuilds polylines and polygons with evenly spaced points: segments no longer than Length, and/or at most the given number of segments. Point attributes are interpolated along the curve; optionally writes the normalized arc length (0 at the start, 1 at the end) to a "curveu" point attribute. Polygons are resampled along their closed perimeter with straight segments.',
-  cook([src], p, ctx) {
+  cook([spl], p, ctx) {
+    const src = splineToPoly(spl);
     const g = src.clone(), mask = groupMask(g, 'prim', p.group, ctx.frame, ctx.time);
     if (!p.dolength && !p.dosegs) return g;
     const cu = p.docurveuattr ? g.addAttrib('point', p.curveuattr || 'curveu', 1) : null;
@@ -201,7 +203,8 @@ defineSop({
     P.toggle('keepin', 'Keep Inside', true), P.toggle('keepout', 'Keep Outside', false),
   ],
   help: 'Cuts curves at two positions along their length (U from 0 to 1, by arc length). Keep Inside keeps the part between First U and Second U; Keep Outside keeps the parts before and after. Closed polygons are opened; their outside part wraps around the start. Point attributes are interpolated at the cuts.',
-  cook([src], p, ctx) {
+  cook([spl], p, ctx) {
+    const src = splineToPoly(spl);
     const g = src.clone(), mask = groupMask(g, 'prim', p.group, ctx.frame, ctx.time);
     const clamp = (x: number) => Math.min(1, Math.max(0, x)), lo = clamp(Math.min(p.domainu1, p.domainu2)), hi = clamp(Math.max(p.domainu1, p.domainu2));
     const out: { pts: number[]; closed: boolean; from: number }[] = [];
@@ -239,7 +242,8 @@ defineSop({
     P.toggle('computeuvs', 'Compute UVs', true),
   ],
   help: 'Sweeps a cross-section along backbone curves to build surfaces: a round tube, ribbon or square tube, or the first curve of the second input (drawn in the XY plane; +Z follows the curve). Frames are computed by parallel transport (minimal twist; closed backbones are seam-corrected). Scale Ramp scales the section along the curve, Roll/Twist rotate it, end caps close open tubes, and Compute UVs writes a point uv (u around, v along).',
-  cook([curves, xsec], p, ctx) {
+  cook([splc, splx], p, ctx) {
+    const curves = splineToPoly(splc), xsec = splx && splineToPoly(splx); // the cross section input is optional
     let sec: Section;
     if (p.surfaceshape === 'input') {
       if (!xsec.numPoints) throw new Error('Connect a cross-section curve to the second input');
@@ -266,7 +270,8 @@ defineSop({
   type: 'polywire', label: 'PolyWire', category: 'Polygon', inputs: 1, minInputs: 1, icon: 'polywire',
   parms: [P.group(), P.float('radius', 'Wire Radius', 0.05), P.int('div', 'Divisions', 8), P.toggle('usewidth', 'Use width Attribute', true, { help: 'Where a point attribute "width" exists, the radius is width/2' })],
   help: 'Builds tubes around the edges of polylines and polygons, with mitered joints so the wire keeps its thickness at corners. The radius can vary per point through the "width" attribute (as written by L-System).',
-  cook([src], p, ctx) {
+  cook([spl], p, ctx) {
+    const src = splineToPoly(spl);
     const out = new Geometry(), mask = groupMask(src, 'prim', p.group, ctx.frame, ctx.time), W = p.usewidth ? src.points.width : undefined;
     const sec = section('tube', 1, p.div);
     src.prims.forEach((prim, pi) => {
@@ -284,7 +289,8 @@ defineSop({
     P.vec2('angle', 'Start/End Angle', [0, 360]), P.toggle('endcaps', 'End Caps', true, { help: 'Close partial revolves of closed profiles' }),
   ],
   help: 'Spins profile curves around an axis (Origin + Direction) to build a surface of revolution. A full 360° sweep wraps around; profile points on the axis are shared, so a profile that starts and ends on the axis makes a closed surface. Partial sweeps of closed profiles can get end caps.',
-  cook([src], p, ctx) {
+  cook([spl], p, ctx) {
+    const src = splineToPoly(spl);
     const axis = norm(p.dir as V3), o = p.origin as V3;
     if (!len(axis)) throw new Error('Direction must not be zero');
     const a0 = p.angle[0] * DEG, span = (p.angle[1] - p.angle[0]) * DEG, full = Math.abs(span) >= TAU - 1e-6;
@@ -324,7 +330,8 @@ defineSop({
     P.toggle('tangentvon', 'Bitangent', false), P.string('tangentv', 'Bitangent Name', 'tangentv', { hideWhen: (p) => !p.tangentvon }),
   ],
   help: 'Computes coordinate frames. Parallel Transport writes point attributes along each curve: the tangent (tangentu), a minimally twisting normal (N) and the bitangent N × T. Primitive mode writes prim attributes: the face normal, the first edge direction as tangent, and their cross product.',
-  cook([src], p, ctx) {
+  cook([spl], p, ctx) {
+    const src = splineToPoly(spl);
     const g = src.clone(), mask = groupMask(g, 'prim', p.group, ctx.frame, ctx.time), cls = p.style === 'curve' ? 'point' : 'prim';
     const A = (on: boolean, name: string) => (on && name ? g.addAttrib(cls, name, 3) : null);
     const aN = A(p.Non, p.N), aT = A(p.tangentuon, p.tangentu), aB = A(p.tangentvon, p.tangentv);
@@ -705,33 +712,46 @@ defineSop({
   },
 });
 
-/** Writes point uv from a projection; `axis` is the projection (ortho) or symmetry (cylinder/sphere) axis. */
+/**
+ * Writes uv from a projection; `axis` is the projection (ortho) or symmetry (cylinder/sphere) axis. Vertex uv (Houdini's
+ * default class) also fixes the wrap seam: a face straddling u = 0/1 gets u + 1 on its low side.
+ */
 function projectUV(src: Geometry, p: Record<string, any>, kind: string, axis: string, frame: number, time: number): Geometry {
-  const g = src.clone(), mask = groupMask(g, 'point', p.group, frame, time), uv = g.addAttrib('point', 'uv', 3);
+  const g = src.clone(), mask = groupMask(g, 'point', p.group, frame, time), vtx = p.class !== 'point', uv = g.addAttrib(vtx ? 'vertex' : 'point', 'uv', 3);
   const inv = composeSRT(p.t, p.r, p.s.map((x: number) => (Math.abs(x) < 1e-9 ? 1e-9 : x))).invert().elements;
-  for (let i = 0; i < g.numPoints; i++) {
-    if (!mask[i]) continue;
+  const at = (i: number) => {
     const [x, y, z] = v3(g.P, i), q = [0, 1, 2].map((r) => inv[r] * x + inv[4 + r] * y + inv[8 + r] * z + inv[12 + r]);
     const [a, b, h] = axis === 'z' ? [q[0], q[1], q[2]] : axis === 'x' ? [q[2], q[1], q[0]] : [q[0], q[2], q[1]];
     const ang = Math.atan2(a, b) / TAU + 0.5;
-    const [u, v] = kind === 'ortho' ? [a + 0.5, b + 0.5] : kind === 'cylin' ? [ang, h + 0.5] : [ang, Math.atan2(h, Math.hypot(a, b)) / Math.PI + 0.5];
-    uv.data[i * 3] = u, uv.data[i * 3 + 1] = v, uv.data[i * 3 + 2] = 0;
+    return kind === 'ortho' ? [a + 0.5, b + 0.5] : kind === 'cylin' ? [ang, h + 0.5] : [ang, Math.atan2(h, Math.hypot(a, b)) / Math.PI + 0.5];
+  };
+  const set = (e: number, c: number[]) => ((uv.data[e * 3] = c[0]), (uv.data[e * 3 + 1] = c[1]), (uv.data[e * 3 + 2] = 0));
+  if (!vtx) {
+    for (let i = 0; i < g.numPoints; i++) if (mask[i]) set(i, at(i));
+    return g;
+  }
+  let v = 0;
+  for (const pr of g.prims) {
+    const c = pr.pts.map(at);
+    if (kind !== 'ortho' && Math.max(...c.map((t) => t[0])) - Math.min(...c.map((t) => t[0])) > 0.5) for (const t of c) if (t[0] < 0.5) t[0] += 1;
+    c.forEach((t, k) => mask[pr.pts[k]] && set(v + k, t));
+    v += pr.pts.length;
   }
   return g;
 }
-const projParms = [P.vec3('t', 'Center', [0, 0, 0]), P.vec3('r', 'Rotate', [0, 0, 0]), P.vec3('s', 'Scale', [1, 1, 1])];
+const projParms = [P.vec3('t', 'Center', [0, 0, 0]), P.vec3('r', 'Rotate', [0, 0, 0]), P.vec3('s', 'Scale', [1, 1, 1]), P.menu('class', 'Attribute Class', ['vertex', 'point'], { menuLabels: ['Vertex', 'Point'], default: 'vertex' })];
 
 defineSop({
   type: 'uvproject', label: 'UV Project', category: 'Texture', inputs: 1, minInputs: 1, icon: 'uvproject',
   parms: [P.group(), P.menu('projection', 'Projection', ['ortho', 'cylin', 'polar'], { menuLabels: ['Orthographic', 'Cylindrical', 'Polar (Spherical)'] }), ...projParms],
-  help: 'Writes point texture coordinates (uv) by projecting through a placeable frame (Center, Rotate, Scale): orthographic along Z, cylindrical around Y, or polar (spherical) around Y. A unit of the scaled frame spans one texture tile.',
+  help: 'Writes vertex (or point) texture coordinates (uv) by projecting through a placeable frame (Center, Rotate, Scale): orthographic along Z, cylindrical around Y, or polar (spherical) around Y. A unit of the scaled frame spans one texture tile.',
   cook: ([src], p, ctx) => projectUV(src, p, p.projection, p.projection === 'ortho' ? 'z' : 'y', ctx.frame, ctx.time),
 });
 
 defineSop({
   type: 'uvtexture', label: 'UV Texture', category: 'Texture', inputs: 1, minInputs: 1, icon: 'uvproject',
   parms: [P.group(), P.menu('type', 'Texture Type', ['ortho', 'polar', 'cylin'], { menuLabels: ['Orthographic', 'Polar', 'Cylindrical'] }), P.menu('axis', 'Axis', ['z', 'y', 'x'], { menuLabels: ['Z Axis', 'Y Axis', 'X Axis'] }), ...projParms],
-  help: 'Assigns point uv with an orthographic, polar or cylindrical projection along the chosen axis, placed by Center, Rotate and Scale. Same projections as UV Project with an explicit axis.',
+  help: 'Assigns vertex (or point) uv with an orthographic, polar or cylindrical projection along the chosen axis, placed by Center, Rotate and Scale. Same projections as UV Project with an explicit axis.',
   cook: ([src], p, ctx) => projectUV(src, p, p.type, p.axis, ctx.frame, ctx.time),
 });
 

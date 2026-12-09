@@ -6,9 +6,26 @@ import { Matrix3, Matrix4, Vector3 } from 'three';
  * Groups are int attributes named `group:<name>` (0/1), so every operation carries them automatically.
  */
 export type Attrib = { size: number; data: any[]; type?: 'float' | 'int' | 'string' };
-/** Polygon (closed) or polyline (open) referencing point indices. Winding is CCW = front face. */
-export type Prim = { pts: number[]; closed: boolean };
-export type AttribClass = 'point' | 'prim';
+/**
+ * Packed primitive payload: shared, never-mutated geometry placed at the prim's single point.
+ * `m` is the 3x3 linear transform (row-major) applied before translating to the point.
+ */
+export type PackedRef = { geo: Geometry; m: number[] };
+/**
+ * Polygon (closed) or polyline (open) referencing point indices. Winding is CCW = front face.
+ * A packed prim has one point and a `packed` payload.
+ */
+export type Prim = { pts: number[]; closed: boolean; packed?: PackedRef };
+/** Vertex attributes are indexed by flat vertex number: vertex k of prim p = vertexOffsets()[p] + k. */
+export type AttribClass = 'point' | 'prim' | 'vertex';
+
+const IDENTITY3 = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+// Houdini's attribute defaults, used when elements gain an attribute they never had (e.g. merging geometry without Cd)
+const DEFAULTS: Record<string, number[]> = { Cd: [1, 1, 1], Alpha: [1], pscale: [1], scale: [1, 1, 1], orient: [0, 0, 0, 1], rot: [0, 0, 0, 1], up: [0, 1, 0] };
+const fill = (name: string, a: Attrib, k: number) => (a.type === 'string' ? '' : (DEFAULTS[name]?.[k % a.size] ?? 0));
+// point attributes that describe the packed transform itself, so unpacking doesn't copy them onto the pieces
+const PACK_SKIP = new Set(['P', 'N', 'up', 'orient', 'pscale', 'scale', 'v', 'w', 'rot', 'trans', 'pivot', 'transform']);
+const copyPrim = (p: Prim): Prim => (p.packed ? { pts: p.pts.slice(), closed: p.closed, packed: { geo: p.packed.geo, m: p.packed.m.slice() } } : { pts: p.pts.slice(), closed: p.closed });
 
 export const GROUP_PREFIX = 'group:';
 
@@ -69,6 +86,7 @@ export class Geometry {
   points: Record<string, Attrib> = { P: { size: 3, data: [] } };
   prims: Prim[] = [];
   primAttribs: Record<string, Attrib> = {};
+  vertexAttribs: Record<string, Attrib> = {};
   detail: Record<string, unknown> = {};
   volumes: Volume[] = [];
 
@@ -79,25 +97,78 @@ export class Geometry {
     return this.points.P.data;
   }
 
+  get numVertices(): number {
+    let n = 0;
+    for (const p of this.prims) n += p.pts.length;
+    return n;
+  }
+  /** Prefix sums of prim vertex counts (length = prims + 1). */
+  vertexOffsets(): Int32Array {
+    const o = new Int32Array(this.prims.length + 1);
+    for (let i = 0; i < this.prims.length; i++) o[i + 1] = o[i] + this.prims[i].pts.length;
+    return o;
+  }
+
   attribs(cls: AttribClass): Record<string, Attrib> {
-    return cls === 'point' ? this.points : this.primAttribs;
+    return cls === 'point' ? this.points : cls === 'prim' ? this.primAttribs : this.vertexAttribs;
   }
   count(cls: AttribClass): number {
-    return cls === 'point' ? this.numPoints : this.prims.length;
+    return cls === 'point' ? this.numPoints : cls === 'prim' ? this.prims.length : this.numVertices;
   }
 
   addPoint(x: number, y: number, z: number): number {
     const i = this.numPoints;
     for (const [name, a] of Object.entries(this.points)) {
       if (name === 'P') a.data.push(x, y, z);
-      else for (let k = 0; k < a.size; k++) a.data.push(a.type === 'string' ? '' : 0);
+      else for (let k = 0; k < a.size; k++) a.data.push(fill(name, a, k));
     }
     return i;
   }
 
   addPrim(pts: number[], closed = true): number {
-    for (const a of Object.values(this.primAttribs)) for (let k = 0; k < a.size; k++) a.data.push(a.type === 'string' ? '' : 0);
+    for (const [name, a] of Object.entries(this.primAttribs)) for (let k = 0; k < a.size; k++) a.data.push(fill(name, a, k));
+    for (const [name, a] of Object.entries(this.vertexAttribs)) for (let k = 0; k < a.size * pts.length; k++) a.data.push(fill(name, a, k));
     return this.prims.push({ pts, closed }) - 1;
+  }
+
+  /** Adds a packed prim showing `geo` at (x,y,z) with 3x3 transform `m`. `geo` is shared, so never mutate it afterwards. */
+  addPacked(geo: Geometry, x: number, y: number, z: number, m: number[] = IDENTITY3): number {
+    const pi = this.addPrim([this.addPoint(x, y, z)], false);
+    this.prims[pi].packed = { geo, m: m.slice() };
+    return pi;
+  }
+  hasPacked(): boolean {
+    return this.prims.some((p) => p.packed);
+  }
+
+  /** Full 4x4 transform of a packed prim (3x3 intrinsic + its point position). */
+  packedTransform(pi: number, out = new Matrix4()): Matrix4 {
+    const m = this.prims[pi].packed?.m ?? IDENTITY3, P = this.P, i = this.prims[pi].pts[0] * 3;
+    return out.set(m[0], m[1], m[2], P[i], m[3], m[4], m[5], P[i + 1], m[6], m[7], m[8], P[i + 2], 0, 0, 0, 1);
+  }
+
+  /**
+   * Replaces packed prims (those where `mask` is true, default all) with their transformed contents, recursively.
+   * Prim attributes, and point attributes of the packed point, are copied onto the pieces unless the piece has them.
+   */
+  unpack(mask?: boolean[]): Geometry {
+    const sel = this.prims.map((p, i) => !!p.packed && (!mask || !!mask[i]));
+    if (!sel.some(Boolean)) return this;
+    const out = this.clone();
+    const otherUse = new Array<boolean>(this.numPoints).fill(false), packUse = new Array<boolean>(this.numPoints).fill(false);
+    this.prims.forEach((p, i) => p.pts.forEach((pt) => ((sel[i] ? packUse : otherUse)[pt] = true)));
+    out.keepPrimsOnly(sel.map((s) => !s));
+    out.keepPoints(packUse.map((u, i) => !u || otherUse[i]));
+    const m = new Matrix4();
+    this.prims.forEach((p, pi) => {
+      if (!sel[pi]) return;
+      const piece = p.packed!.geo.unpack().clone().transform(this.packedTransform(pi, m));
+      const pt = p.pts[0];
+      for (const [k, a] of Object.entries(this.primAttribs)) if (!piece.primAttribs[k]) fillAttrib(piece, 'prim', k, a, pi);
+      for (const [k, a] of Object.entries(this.points)) if (!PACK_SKIP.has(k) && !piece.points[k]) fillAttrib(piece, 'point', k, a, pt);
+      out.append(piece);
+    });
+    return out;
   }
 
   /** Returns the attribute, creating it (filled with `def`) if missing or of a different size. */
@@ -143,7 +214,8 @@ export class Geometry {
     const g = new Geometry();
     g.points = cloneAttribs(this.points);
     g.primAttribs = cloneAttribs(this.primAttribs);
-    g.prims = this.prims.map((p) => ({ pts: p.pts.slice(), closed: p.closed }));
+    g.vertexAttribs = cloneAttribs(this.vertexAttribs);
+    g.prims = this.prims.map(copyPrim);
     g.detail = structuredClone(this.detail);
     g.volumes = this.volumes.map((v) => v.clone());
     return g;
@@ -154,7 +226,12 @@ export class Geometry {
     const n0 = this.numPoints;
     mergeAttribs(this.points, o.points, n0, o.numPoints);
     mergeAttribs(this.primAttribs, o.primAttribs, this.prims.length, o.prims.length);
-    for (const p of o.prims) this.prims.push({ pts: p.pts.map((i) => i + n0), closed: p.closed });
+    if (Object.keys(this.vertexAttribs).length || Object.keys(o.vertexAttribs).length) mergeAttribs(this.vertexAttribs, o.vertexAttribs, this.numVertices, o.numVertices);
+    for (const p of o.prims) {
+      const q = copyPrim(p);
+      for (let k = 0; k < q.pts.length; k++) q.pts[k] += n0;
+      this.prims.push(q);
+    }
     for (const [k, v] of Object.entries(o.detail)) if (!(k in this.detail)) this.detail[k] = structuredClone(v);
     for (const v of o.volumes) this.volumes.push(v.clone());
     return this;
@@ -170,10 +247,15 @@ export class Geometry {
     const v = new Vector3();
     const P = this.P;
     for (let i = 0; i < P.length; i += 3) v.fromArray(P, i).applyMatrix4(m).toArray(P, i);
-    const N = this.points.N;
-    if (N?.size === 3) {
-      const nm = new Matrix3().getNormalMatrix(m);
-      for (let i = 0; i < N.data.length; i += 3) v.fromArray(N.data, i).applyMatrix3(nm).normalize().toArray(N.data, i);
+    const nm = new Matrix3().getNormalMatrix(m);
+    for (const N of [this.points.N, this.vertexAttribs.N])
+      if (N?.size === 3) for (let i = 0; i < N.data.length; i += 3) v.fromArray(N.data, i).applyMatrix3(nm).normalize().toArray(N.data, i);
+    const e = m.elements; // column-major
+    for (const p of this.prims) {
+      if (!p.packed) continue;
+      const a = p.packed.m, r: number[] = [];
+      for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) r.push(e[i] * a[j] + e[4 + i] * a[3 + j] + e[8 + i] * a[6 + j]);
+      p.packed.m = r;
     }
     return this;
   }
@@ -222,16 +304,36 @@ export class Geometry {
     for (let i = 0; i < remap.length; i++) if (mask[i]) remap[i] = n++;
     filterAttribs(this.points, mask);
     const keepPrim = this.prims.map((p) => p.pts.every((i) => remap[i] >= 0));
-    filterAttribs(this.primAttribs, keepPrim);
-    this.prims = this.prims.filter((_, i) => keepPrim[i]).map((p) => ({ pts: p.pts.map((i) => remap[i]), closed: p.closed }));
+    this.keepPrimsOnly(keepPrim);
+    for (const p of this.prims) for (let k = 0; k < p.pts.length; k++) p.pts[k] = remap[p.pts[k]];
     return this;
   }
 
   /** Keeps prims where mask is true; points are left alone. */
   keepPrimsOnly(mask: boolean[]): this {
+    if (Object.keys(this.vertexAttribs).length) {
+      const vm: boolean[] = [];
+      this.prims.forEach((p, i) => p.pts.forEach(() => vm.push(!!mask[i])));
+      filterAttribs(this.vertexAttribs, vm);
+    }
     filterAttribs(this.primAttribs, mask);
-    this.prims = this.prims.filter((_, i) => mask[i]);
+    this.prims = this.prims.filter((_, i) => mask[i]).map(copyPrim);
     return this;
+  }
+
+  /** Drops vertex attributes whose length no longer matches the vertex count (a node rebuilt prims without them). */
+  validateVertexAttribs(): this {
+    const n = this.numVertices;
+    for (const [k, a] of Object.entries(this.vertexAttribs)) if (a.data.length !== n * a.size) delete this.vertexAttribs[k];
+    return this;
+  }
+
+  /** Point-or-vertex attribute value for vertex `v` (flat index) of point `pt`: vertex wins, as in Houdini. */
+  vertexOrPoint(name: string): ((pt: number, v: number) => number[]) | null {
+    const va = this.vertexAttribs[name], pa = this.points[name];
+    if (va && va.type !== 'string') return (_pt, v) => va.data.slice(v * va.size, v * va.size + va.size);
+    if (pa && pa.type !== 'string') return (pt) => pa.data.slice(pt * pa.size, pt * pa.size + pa.size);
+    return null;
   }
 
   /** Keeps prims where mask is true, then drops points no longer used by any prim. */
@@ -245,6 +347,14 @@ export class Geometry {
   bbox(): { min: Vector3; max: Vector3 } {
     const min = new Vector3(Infinity, Infinity, Infinity), max = new Vector3(-Infinity, -Infinity, -Infinity), v = new Vector3();
     for (let i = 0; i < this.P.length; i += 3) v.fromArray(this.P, i), min.min(v), max.max(v);
+    const m = new Matrix4();
+    this.prims.forEach((p, pi) => {
+      if (!p.packed) return;
+      const b = p.packed.geo.bbox();
+      if (b.min.x > b.max.x) return;
+      this.packedTransform(pi, m);
+      for (let c = 0; c < 8; c++) v.set(c & 1 ? b.max.x : b.min.x, c & 2 ? b.max.y : b.min.y, c & 4 ? b.max.z : b.min.z).applyMatrix4(m), min.min(v), max.max(v);
+    });
     return { min, max };
   }
 }
@@ -257,13 +367,19 @@ function cloneAttribs(src: Record<string, Attrib>): Record<string, Attrib> {
 
 function mergeAttribs(dst: Record<string, Attrib>, src: Record<string, Attrib>, nDst: number, nSrc: number) {
   for (const [k, a] of Object.entries(src))
-    if (!dst[k]) dst[k] = { ...a, data: new Array(nDst * a.size).fill(a.type === 'string' ? '' : 0) };
+    if (!dst[k]) dst[k] = { ...a, data: Array.from({ length: nDst * a.size }, (_, i) => fill(k, a, i)) };
   for (const [k, d] of Object.entries(dst)) {
     const s = src[k];
     // push loop, not concat/spread: append is called in loops (copy to points) and must stay linear
     if (s && s.size === d.size && (s.type === 'string') === (d.type === 'string')) for (let i = 0; i < s.data.length; i++) d.data.push(s.data[i]);
-    else for (let i = 0; i < nSrc * d.size; i++) d.data.push(d.type === 'string' ? '' : 0);
+    else for (let i = 0; i < nSrc * d.size; i++) d.data.push(fill(k, d, i));
   }
+}
+
+function fillAttrib(g: Geometry, cls: AttribClass, name: string, src: Attrib, i: number) {
+  const n = g.count(cls), d = new Array(n * src.size);
+  for (let e = 0; e < n; e++) for (let k = 0; k < src.size; k++) d[e * src.size + k] = src.data[i * src.size + k];
+  g.attribs(cls)[name] = { ...src, data: d };
 }
 
 function filterAttribs(set: Record<string, Attrib>, mask: boolean[]) {

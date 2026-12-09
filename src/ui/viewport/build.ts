@@ -2,6 +2,15 @@
 import * as THREE from 'three';
 import type { Attrib, Geometry } from '../../core/geometry.ts';
 
+// shortcut: packed prims draw by unpacking (cached per geometry); prim picking then counts unpacked prims. Use InstancedMesh when scenes get heavy.
+const unpacked = new WeakMap<Geometry, Geometry>();
+const forDisplay = (g: Geometry) => {
+  if (!g.hasPacked()) return g;
+  let u = unpacked.get(g);
+  if (!u) unpacked.set(g, (u = g.unpack()));
+  return u;
+};
+
 export type Shading = 'smoothwire' | 'smooth' | 'wire' | 'flat';
 export type DisplayOpts = { shading: Shading; points: boolean; normals: boolean; pointSize: number; wireOpacity: number; ghostOpacity: number; backface: boolean };
 
@@ -42,11 +51,15 @@ function shadedMaterial(backface: boolean): THREE.MeshStandardMaterial {
   return m;
 }
 
-export function buildObjects(geo: Geometry, o: DisplayOpts, ghost: boolean, material: THREE.Material | null): { objs: THREE.Object3D[]; pick: PickData } {
+export function buildObjects(geoIn: Geometry, o: DisplayOpts, ghost: boolean, material: THREE.Material | null): { objs: THREE.Object3D[]; pick: PickData } {
+  const geo = forDisplay(geoIn);
   const np = geo.numPoints, prims = geo.prims, nprim = prims.length;
   const P = new Float32Array(geo.P);
   const ptCd = vec3Data(geo.points.Cd), prCd = vec3Data(geo.primAttribs.Cd), ptN = vec3Data(geo.points.N);
-  const uvA = geo.points.uv, uvs = uvA && uvA.type !== 'string' && uvA.size >= 2 ? uvA.size : 0; // point uv (first 2 components) for textured previews
+  const vtN = vec3Data(geo.vertexAttribs.N), vtCd = vec3Data(geo.vertexAttribs.Cd), vo = geo.vertexOffsets();
+  // uv (first 2 components) for textured previews: vertex uv wins over point uv, as in Houdini
+  const vuv = geo.vertexAttribs.uv, vtUV = !!vuv && vuv.type !== 'string' && vuv.size >= 2;
+  const uvA = vtUV ? vuv : geo.points.uv, uvs = uvA && uvA.type !== 'string' && uvA.size >= 2 ? uvA.size : 0;
   const flat = o.shading === 'flat';
   const fn = new Float32Array(nprim * 3), cen = new Float32Array(nprim * 3), closed = new Uint8Array(nprim), used = new Uint8Array(np);
   const incStart = new Int32Array(np + 1);
@@ -76,7 +89,7 @@ export function buildObjects(geo: Geometry, o: DisplayOpts, ghost: boolean, mate
   const dot = (a: number, b: number) => fn[a * 3] * fn[b * 3] + fn[a * 3 + 1] * fn[b * 3 + 1] + fn[a * 3 + 2] * fn[b * 3 + 2];
 
   // a point shares one vertex across its faces when all of them are within the cusp angle (keeps buffers indexed and small)
-  const shareable = !flat && !prCd;
+  const shareable = !flat && !prCd && !vtN && !vtCd && !vtUV;
   const vid = new Int32Array(np).fill(-1); // -1 = shareable, not yet emitted; -2 = split per face
   if (shareable && !ptN)
     for (let i = 0; i < np; i++) {
@@ -91,10 +104,12 @@ export function buildObjects(geo: Geometry, o: DisplayOpts, ghost: boolean, mate
     if (!closed[pi]) continue;
     const pts = prims[pi].pts;
     vids.length = 0;
-    for (const pt of pts) {
+    for (let vk = 0; vk < pts.length; vk++) {
+      const pt = pts[vk], vx = vo[pi] + vk;
       if (shareable && vid[pt] >= 0) { vids.push(vid[pt]); continue; }
       let nx = 0, ny = 0, nz = 0;
       if (flat) nx = fn[pi * 3], ny = fn[pi * 3 + 1], nz = fn[pi * 3 + 2];
+      else if (vtN) nx = vtN[vx * 3], ny = vtN[vx * 3 + 1], nz = vtN[vx * 3 + 2];
       else if (ptN) nx = ptN[pt * 3], ny = ptN[pt * 3 + 1], nz = ptN[pt * 3 + 2];
       else {
         for (let k = incStart[pt]; k < incStart[pt + 1]; k++) {
@@ -104,11 +119,12 @@ export function buildObjects(geo: Geometry, o: DisplayOpts, ghost: boolean, mate
         const l = Math.hypot(nx, ny, nz) || 1;
         nx /= l, ny /= l, nz /= l;
       }
-      const c = prCd ?? ptCd, ci = prCd ? pi * 3 : pt * 3;
+      const c = vtCd ?? prCd ?? ptCd, ci = vtCd ? vx * 3 : prCd ? pi * 3 : pt * 3;
       pos[nv * 3] = P[pt * 3], pos[nv * 3 + 1] = P[pt * 3 + 1], pos[nv * 3 + 2] = P[pt * 3 + 2];
       nor[nv * 3] = nx, nor[nv * 3 + 1] = ny, nor[nv * 3 + 2] = nz;
       col[nv * 3] = c ? c[ci] : GREY[0], col[nv * 3 + 1] = c ? c[ci + 1] : GREY[1], col[nv * 3 + 2] = c ? c[ci + 2] : GREY[2];
-      if (uvs) uv[nv * 2] = uvA!.data[pt * uvs], uv[nv * 2 + 1] = uvA!.data[pt * uvs + 1];
+      const ui = (vtUV ? vx : pt) * uvs;
+      if (uvs) uv[nv * 2] = uvA!.data[ui], uv[nv * 2 + 1] = uvA!.data[ui + 1];
       if (shareable && vid[pt] === -1) vid[pt] = nv;
       vids.push(nv++);
     }

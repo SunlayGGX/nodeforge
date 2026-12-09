@@ -15,7 +15,7 @@ import { polygonize, splat } from '../sim/surface.ts';
 import { OceanEval, spectrum } from '../sim/ocean.ts';
 
 /** Popnet-style sim state: reset on parm/scene edits or rewind, then step frame by frame. */
-function simState<S extends { key: string; frame: number }>(ctx: CookContext, p: Record<string, any>, init: () => Omit<S, 'key' | 'frame'>, valid = (_s: S) => true): S {
+export function simState<S extends { key: string; frame: number }>(ctx: CookContext, p: Record<string, any>, init: () => Omit<S, 'key' | 'frame'>, valid = (_s: S) => true): S {
   const key = JSON.stringify(p) + '|' + ctx.scene.version;
   let s = ctx.node.state as S | undefined;
   if (!s || s.key !== key || ctx.frame < s.frame || !valid(s)) s = ctx.node.state = { ...init(), key, frame: p.startframe } as S;
@@ -23,7 +23,7 @@ function simState<S extends { key: string; frame: number }>(ctx: CookContext, p:
 }
 
 /** Input `i` at frame f: reuses the current-frame input when the upstream node isn't animated. */
-function inputAt(ctx: CookContext, i: number, f: number, cur: Geometry): Geometry {
+export function inputAt(ctx: CookContext, i: number, f: number, cur: Geometry): Geometry {
   return f === ctx.frame || !ctx.node.inputConn(i)?.node.timeDep ? cur : (ctx.input(i, f) ?? cur);
 }
 
@@ -349,7 +349,7 @@ defineSop({
 registerIcon('ocean', '<path d="M2 14c3-4 5-4 7 0s4 4 6 0 4-4 7 0"/><path d="M2 19c3-3 5-3 7 0s4 3 6 0 4-3 7 0"/><path d="M14 9c1-3 4-4 6-2"/>', '#ff9d6b');
 
 /** Appends SOPs one after another to the current object (re-selecting it at object level). */
-function appendChain(app: App, ...steps: [string, Record<string, any>?][]) {
+export function appendChain(app: App, ...steps: [string, Record<string, any>?][]) {
   const obj = currentObject(app);
   if (!obj) throw new Error('Select a geometry object first');
   for (const [type, parms] of steps) {
@@ -358,7 +358,7 @@ function appendChain(app: App, ...steps: [string, Record<string, any>?][]) {
   }
 }
 
-function newObject(app: App, name: string, specs: Parameters<typeof buildObject>[2]) {
+export function newObject(app: App, name: string, specs: Parameters<typeof buildObject>[2]) {
   const obj = buildObject(app.scene, name, specs, {}, { x: app.scene.obj.list().length * 30, y: app.scene.obj.list().length * 50 });
   if (app.cwd !== app.scene.obj) app.setCwd(app.scene.obj);
   app.select([obj]);

@@ -1,23 +1,41 @@
 # Nodeforge
 
-Nodeforge is a procedural, node-based 3D application modelled on Houdini's workflow and layout. It runs in the browser and is written in TypeScript with three.js.
+Nodeforge is a procedural, node-based 3D application modelled on Houdini's workflow and layout. It is written in TypeScript with three.js and runs as a Windows desktop app or in the browser.
 
-It has a hierarchy of node networks: objects, geometry (SOPs), VOPs, materials, compositing, channels, tasks and outputs. Parameters take expressions and keyframes. It also includes a VEX-style wrangle language, digital assets, simulation solvers (Vellum, RBD, FLIP, Pyro, Ocean), a path-traced renderer, and a Houdini-like interface with shelves, tabbed panes and a playbar.
+It has a hierarchy of node networks: objects, geometry (SOPs), dynamics (DOPs), a USD-style stage (LOPs), VOPs, materials, compositing, channels, tasks and outputs, 314 node types in all. Parameters take expressions and keyframes. Wrangles run real VEX. It includes digital assets, packed primitives and vertex attributes, NURBS, UV unwrapping, heightfield terrain, KineFX-style rigging and crowds, simulation solvers (POP, Vellum, RBD, FLIP with whitewater, Pyro, MPM, Ocean), a GPU and CPU path tracer, and a Houdini-like interface with shelves, desktops, tabbed panes and a playbar.
 
 It is not affiliated with SideFX and does not use Houdini's name, logo or icons. See [FEATURES.md](FEATURES.md) for what exists and what doesn't, and [ARCHITECTURE.md](ARCHITECTURE.md) for the code layout and how to add nodes.
 
-## Run
+## Download
+
+- **Windows:** download `Nodeforge-0.0.1-x64.msi` from the [releases page](https://github.com/SunlayGGX/nodeforge/releases) or the [download site](https://sunlayggx.github.io/nodeforge/). The setup wizard asks for the install folder and the shortcuts; uninstall from Settings › Apps. The installer isn't code-signed yet, so SmartScreen may ask you to confirm (More info › Run anyway).
+- **Browser:** [run it online](https://sunlayggx.github.io/nodeforge/app/) in Chrome or Edge.
+
+## Run from source
 
 ```bash
 npm install
 npm run dev        # http://localhost:5173
 npm test           # engine tests (Node 22.6+ runs .ts directly)
 npm run build      # type check + production bundle in dist/
+node scripts/check-examples.ts   # cooks every example scene and reports node errors
 ```
+
+## Build the desktop app and the MSI (Windows)
+
+```bash
+dotnet tool install wix --version 5.0.2 --tool-path .tools
+.tools/wix extension add WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
+npm run package:win   # release/Nodeforge-win32-x64 and release/Nodeforge-<version>-x64.msi
+npm run site          # release/site: download page + browser build
+```
+
+The installer uses WiX Toolset v5 (MS-RL). WiX v6 and later need the Open Source Maintenance Fee EULA, so the build pins v5. Sources are in `installer/` (the wizard adds a Shortcuts page to the standard install-folder dialogs) and `electron/main.cjs` (the desktop shell). `npm run icons` regenerates the icon and installer artwork from `build/icon.svg`.
 
 ## Quick tour
 
-- **File > Examples** has scenes to start from: terrain, particle fountain, extrude + subdivide, Vellum cloth, RBD destruction, FLIP tank, ocean, wrangle ripple. You can also load one at startup with `?example=<name>`.
+- **File › Examples** has scenes to start from: terrain, particle fountain, extrude + subdivide, Vellum cloth, RBD destruction, FLIP tank, FLIP whitewater, ocean, wrangle ripple, DOP particles, MPM snow, grain pile, NURBS surfaces, remesh and bridge, eroded terrain, character walk, crowd, UV unwrap and a Solaris stage. You can also load one at startup with `?example=<name>`.
+- **Desktops** (top right): Build, Animate, Technical Director, Composite, Lookdev and Solaris.
 - **Shelves** (top) create objects with a SOP inside, like Houdini's shelf tools. FX shelves add solvers to the selected object.
 - **Network view:**
   - Creating and wiring: **Tab** adds a node. Drag between ports to wire; drop a node onto a wire to insert it.
@@ -30,20 +48,29 @@ npm run build      # type check + production bundle in dist/
   - Navigation: **Alt+LMB** (or **Space+LMB**) tumbles, **MMB** pans, **RMB** dollies. In the View tool (**Esc**) a plain left-drag tumbles.
   - Views: **H** homes the view, **F** frames the selection, **Space+1–4** switch to persp / top / front / right, **B** toggles quad view, **D** opens Display Options.
   - Tools: **S** select, **T / R / E** move / rotate / scale, **Enter** shows the handle.
-  - Selecting: inside a geometry network, **1–4** pick the object / point / edge / primitive selection mode. Click, Shift or Ctrl, or box-drag to select. **Delete** then appends a Blast node, and **T / R / E** append a grouped Transform.
+  - Selecting: inside a geometry network, **1–4** pick the object / point / edge / primitive selection mode. Click, Shift or Ctrl, or box-drag to select. **Delete** then appends a Blast node (a Dissolve node for edges), and **T / R / E** append a grouped Transform.
   - Flipbook: the button above the viewport exports a WebM video.
+- **Solaris:** dive into `/stage` to see the USD-style stage; the Scene Graph Tree lists its prims. File › Export Stage writes `.usda`.
 - **Assets** menu: turn a subnet into a digital asset, save its definition, export or install libraries.
-- **Render** menu: the Render View path traces the scene through a camera. Karma ROPs in `/out` render sequences to PNG.
+- **Render** menu: the Render View path traces the scene on the GPU (XPU) or CPU, with AOVs, denoising, depth of field and IPR. Karma ROPs in `/out` render sequences to PNG.
 - **Python Shell** pane: a JavaScript console with a `hou`-like API, for example `hou.node('/obj').createNode('geo')`.
 
-## Wrangle example
+## Wrangle example (VEX)
 
-```js
-@P.y += sin(@P.x * 2 + @Frame * 0.1) * 0.2;      // read and write components
-@Cd = [1, fit(@P.y, -1, 1, 0, 1), 0];           // assign whole vectors
-f@mask = @ptnum % 2;  s@name = "piece" + @ptnum; // typed new attributes
-i@group_top = @P.y > 0;                          // group membership
-const nb = nearpoints(1, @P, 0.5, 8);            // query the second input
+```c
+float d = length(@P);
+@P.y += sin(d * 4 - @Frame * 0.2) * 0.1;          // read and write components
+@Cd = set(1, fit(@P.y, -0.1, 0.1, 0, 1), 0);       // vectors
+f@mask = @ptnum % 2;  s@name = sprintf("piece%d", @ptnum);
+i@group_top = @P.y > 0;                            // group membership
+int nb[] = nearpoints(1, @P, 0.5, 8);              // query the second input
+foreach (int pt; nb) v@N += point(1, "P", pt) - @P;
 ```
 
-**Security:** expressions, wrangles and the shell run real JavaScript with page privileges, the same way Python inside a `.hip` file does. Only open scene files you trust.
+Help › VEX Functions lists the 235 built-ins with their signatures.
+
+**Security:** expressions, the shell and old JavaScript-style wrangles run real JavaScript with the app's privileges, the same way Python inside a `.hip` file does. Only open scene files you trust.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Houdini is a trademark of Side Effects Software Inc.; this project is not affiliated with it.

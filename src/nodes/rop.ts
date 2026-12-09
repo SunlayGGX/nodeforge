@@ -5,7 +5,8 @@ import { toOBJ } from '../core/obj.ts';
 import { exportScene, type RenderScene } from '../render/scene_export.ts';
 import { registerIcon } from '../ui/icons.ts';
 
-export type KarmaSettings = { camera: string; resx?: number; resy?: number; spp: number; maxDepth: number };
+/** engine: 'cpu' | 'xpu' (GPU, falls back to CPU); dof: camera depth of field; denoise: à-trous denoiser on the result. */
+export type KarmaSettings = { camera: string; resx?: number; resy?: number; spp: number; maxDepth: number; engine?: string; dof?: boolean; denoise?: boolean };
 
 /** Browser-side implementations, registered by src/render/client.ts and the Render View (node packs stay DOM-free). */
 export const ropHooks: {
@@ -35,7 +36,10 @@ const need = <T>(f: T | undefined): T => {
 export function karmaSettings(scene: Scene, node: Node, frame = scene.frame): KarmaSettings {
   const p = (n: string) => scene.parm(node, n, frame);
   const ov = p('override_res');
-  return { camera: p('camera'), resx: ov ? p('resx') : undefined, resy: ov ? p('resy') : undefined, spp: Math.max(1, p('samples')), maxDepth: Math.max(1, p('maxdepth')) };
+  return {
+    camera: p('camera'), resx: ov ? p('resx') : undefined, resy: ov ? p('resy') : undefined, spp: Math.max(1, p('samples')), maxDepth: Math.max(1, p('maxdepth')),
+    engine: p('engine'), dof: p('dof'), denoise: p('denoise'),
+  };
 }
 
 defineNode({
@@ -47,8 +51,11 @@ defineNode({
     P.toggle('override_res', 'Override Camera Resolution', false, { folder: 'Camera' }),
     P.int('resx', 'Resolution X', 640, { folder: 'Camera', hideWhen: (p) => !p.override_res }),
     P.int('resy', 'Resolution Y', 360, { folder: 'Camera', hideWhen: (p) => !p.override_res }),
+    P.menu('engine', 'Rendering Engine', ['xpu', 'cpu'], { folder: 'Rendering', menuLabels: ['XPU (GPU, CPU fallback)', 'CPU'] }),
     P.int('samples', 'Pixel Samples', 32, { folder: 'Rendering', min: 1, max: 1024 }),
     P.int('maxdepth', 'Max Ray Depth', 6, { folder: 'Rendering', min: 1, max: 32 }),
+    P.toggle('dof', 'Enable Depth of Field', false, { folder: 'Rendering', help: "Uses the camera's F-Stop and Focus Distance" }),
+    P.toggle('denoise', 'Denoise', false, { folder: 'Rendering', help: 'Edge-aware à-trous filter guided by the albedo and normal AOVs' }),
     P.string('picture', 'Output Picture', '$OS.$F4.png', { folder: 'Output', help: 'PNG file name; $F4 = zero-padded frame. Files are downloaded by the browser.' }),
   ],
   buttons: {
@@ -63,7 +70,7 @@ defineNode({
       need(ropHooks.renderView)(karmaSettings(scene, node));
     },
   },
-  help: 'Renders the scene with the built-in progressive path tracer (Karma CPU style: diffuse, GGX specular, glass, emission, area/point/spot/distant lights and environment light). Render to Disk renders the current frame, or the frame range, to PNG files that the browser downloads; Render to MPlay shows the render in the Render View. Resolution comes from the camera unless overridden.',
+  help: 'Renders the scene with the built-in progressive path tracer, on the GPU (XPU, WebGL2) or on CPU workers: diffuse, GGX specular, glass, emission, area/point/spot/distant lights, environment light, fog volumes (Pyro smoke and fire), depth of field and an optional denoiser. Render to Disk renders the current frame, or the frame range, to PNG files that the browser downloads; Render to MPlay shows the render in the Render View. Resolution comes from the camera unless overridden.',
 });
 
 defineNode({

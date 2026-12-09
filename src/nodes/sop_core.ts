@@ -20,6 +20,13 @@ export function copyPoint(g: Geometry, from: number, x: number, y: number, z: nu
 export function copyPrimAttribs(g: Geometry, from: number, to: number): void {
   for (const a of Object.values(g.primAttribs)) for (let t = 0; t < a.size; t++) a.data[to * a.size + t] = a.data[from * a.size + t];
 }
+/** Sets the vertex attributes of the last added prim from flat vertices `from` (one per vertex of that prim). */
+export function copyLastVertices(g: Geometry, from: number[]): void {
+  for (const a of Object.values(g.vertexAttribs)) {
+    const base = a.data.length / a.size - from.length;
+    from.forEach((f, k) => { for (let t = 0; t < a.size; t++) a.data[(base + k) * a.size + t] = a.data[f * a.size + t]; });
+  }
+}
 
 // ================================================================================ Generate
 
@@ -251,7 +258,7 @@ defineSop({
 
 defineSop({
   type: 'copytopoints', label: 'Copy to Points', category: 'Copy', inputs: 2, minInputs: 2, inputLabels: ['Geometry to copy', 'Target points'], icon: 'copy',
-  parms: [P.string('targetgroup', 'Target Points', '', { help: 'Group pattern on the target points' }), P.toggle('usenormal', 'Orient to N (+Z along N)', true), P.toggle('transform', 'Transform Using Target Point Orientations', true), P.string('copyattribs', 'Attributes from Target', '*', { help: 'Space-separated names or * (Cd, pscale … are copied onto each copy)' })],
+  parms: [P.string('targetgroup', 'Target Points', '', { help: 'Group pattern on the target points' }), P.toggle('usenormal', 'Orient to N (+Z along N)', true), P.toggle('transform', 'Transform Using Target Point Orientations', true), P.string('copyattribs', 'Attributes from Target', '*', { help: 'Space-separated names or * (Cd, pscale … are copied onto each copy)' }), P.toggle('pack', 'Pack and Instance', false, { help: 'Each copy becomes one packed primitive sharing the source geometry (fast, low memory)' })],
   help: 'Copies the first input onto each point of the second, using P, N/up or orient, pscale and scale.',
   cook([src, tgt], p, ctx) {
     const out = new Geometry();
@@ -275,6 +282,17 @@ defineSop({
       const ps = p.transform && PS?.size === 1 ? PS.data[i] : 1;
       s.set(ps, ps, ps);
       if (p.transform && SC?.size === 3) s.multiply(tmp.fromArray(SC.data, i * 3));
+      if (p.pack) {
+        const e = m.compose(origin, q, s).elements;
+        out.addPacked(src, pos.x, pos.y, pos.z, [e[0], e[4], e[8], e[1], e[5], e[9], e[2], e[6], e[10]]);
+        const pt = out.numPoints - 1;
+        for (const [k, a] of carry) {
+          const d = a.type === 'string' ? out.addStringAttrib('point', k) : out.addAttrib('point', k, a.size);
+          for (let t = 0; t < a.size; t++) d.data[pt * a.size + t] = a.data[i * a.size + t];
+        }
+        out.addAttrib('prim', 'copynum', 1, [], 'int').data[out.prims.length - 1] = i;
+        continue;
+      }
       const c = src.clone().transform(m.compose(pos, q, s));
       for (const [k, a] of carry) {
         if (a.type === 'string') {
@@ -364,7 +382,7 @@ defineSop({
     const g = src.clone(), P_ = g.P, n = new Vector3(), c = new Vector3(), v = new Vector3();
     const count = g.prims.length;
     const mask = groupMask(g, 'prim', p.group, ctx.frame, ctx.time);
-    const front = new Set<number>(), side = new Set<number>(), dropFront: number[] = [];
+    const front = new Set<number>(), side = new Set<number>(), dropFront: number[] = [], off = g.vertexOffsets();
     for (let pi = 0; pi < count; pi++) {
       const prim = g.prims[pi];
       if (!mask[pi] || !prim.closed || prim.pts.length < 3) continue;
@@ -378,13 +396,15 @@ defineSop({
         v.addScaledVector(n, p.dist);
         return copyPoint(g, i, v.x, v.y, v.z);
       });
+      const v0 = off[pi];
       if (p.outputside)
         for (let k = 0; k < old.length; k++) {
           const k1 = (k + 1) % old.length, s = g.addPrim([old[k], old[k1], nu[k1], nu[k]]);
           copyPrimAttribs(g, pi, s);
+          copyLastVertices(g, [v0 + k, v0 + k1, v0 + k1, v0 + k]);
           side.add(s);
         }
-      if (p.outputback) copyPrimAttribs(g, pi, g.addPrim(old.slice().reverse()));
+      if (p.outputback) copyPrimAttribs(g, pi, g.addPrim(old.slice().reverse())), copyLastVertices(g, old.map((_, k) => v0 + old.length - 1 - k));
       prim.pts = nu;
       front.add(pi);
       if (!p.outputfront) dropFront.push(pi);
@@ -409,15 +429,22 @@ defineSop({
 
 defineSop({
   type: 'normal', label: 'Normal', category: 'Attribute', inputs: 1, minInputs: 1, icon: 'normal',
-  parms: [P.menu('type', 'Add Normals To', CLS, { menuLabels: CLS_LABELS })],
-  help: 'Computes N (area-weighted point normals, or face normals).',
+  parms: [
+    P.menu('type', 'Add Normals To', ['point', 'vertex', 'prim', 'detail'], { menuLabels: ['Points', 'Vertices', 'Primitives', 'Detail'], default: 'vertex' }),
+    P.float('cuspangle', 'Cusp Angle', 60, { min: 0, max: 180, hideWhen: (p) => p.type !== 'vertex' }),
+  ],
+  help: 'Computes N on points (area-weighted average), vertices (averaged only over faces within the cusp angle, so hard edges stay sharp), primitives (face normals) or detail (overall normal). N on other classes is removed.',
   cook([src], p) {
     const g = src.clone();
+    for (const c of ['point', 'vertex', 'prim'] as const) delete g.attribs(c).N;
+    delete g.detail.N;
+    const fn = g.prims.map((_, i) => g.primNormal(i));
     if (p.type === 'point') g.addAttrib('point', 'N', 3).data = g.computePointNormals();
-    else {
-      const a = g.addAttrib('prim', 'N', 3), n = new Vector3();
-      for (let i = 0; i < g.prims.length; i++) g.primNormal(i, n).normalize().toArray(a.data, i * 3);
-    }
+    else if (p.type === 'vertex') g.addAttrib('vertex', 'N', 3).data = vertexNormals(g, fn, p.cuspangle);
+    else if (p.type === 'prim') {
+      const a = g.addAttrib('prim', 'N', 3);
+      fn.forEach((n, i) => n.clone().normalize().toArray(a.data, i * 3));
+    } else g.detail.N = fn.reduce((s, n) => s.add(n), new Vector3()).normalize().toArray();
     return g;
   },
 });
@@ -446,6 +473,19 @@ defineSop({
   },
 });
 
+/** Vertex normals: area-weighted sum of the faces around the point whose normals are within `cusp` degrees of the vertex's own face. */
+function vertexNormals(g: Geometry, fn: Vector3[], cusp: number): number[] {
+  const inc: number[][] = Array.from({ length: g.numPoints }, () => []), c = Math.cos((cusp * Math.PI) / 180) - 1e-9;
+  const un = fn.map((n) => n.clone().normalize()), out: number[] = [], s = new Vector3();
+  g.prims.forEach((pr, i) => pr.closed && pr.pts.length >= 3 && pr.pts.forEach((v) => inc[v].push(i)));
+  g.prims.forEach((pr, i) => pr.pts.forEach((v) => {
+    s.set(0, 0, 0);
+    for (const q of inc[v]) if (q === i || un[q].dot(un[i]) >= c) s.add(fn[q]);
+    (s.lengthSq() > 0 ? s.normalize() : s.set(0, 1, 0)).toArray(out, out.length);
+  }));
+  return out;
+}
+
 function evalRampColor(r: any, t: number): number[] {
   const keys = [...(r?.keys ?? [])].sort((a: any, b: any) => a.t - b.t);
   if (!keys.length) return [t, t, t];
@@ -462,9 +502,9 @@ function evalRampColor(r: any, t: number): number[] {
 defineSop({
   type: 'attribwrangle', label: 'Attribute Wrangle', category: 'Attribute', inputs: 4, minInputs: 1, icon: 'wrangle',
   inputLabels: ['Geometry', 'Input 2', 'Input 3', 'Input 4'],
-  parms: [P.string('group', 'Group', ''), P.menu('class', 'Run Over', ['point', 'prim', 'detail'], { menuLabels: ['Points', 'Primitives', 'Detail (only once)'] }), P.code('snippet', 'VEXpression', '@P.y += sin(@P.x * 2 + @Frame * 0.1) * 0.2;')],
+  parms: [P.string('group', 'Group', ''), P.menu('class', 'Run Over', ['point', 'vertex', 'prim', 'detail'], { menuLabels: ['Points', 'Vertices', 'Primitives', 'Detail (only once)'] }), P.code('snippet', 'VEXpression', '@P.y += sin(@P.x * 2 + @Frame * 0.1) * 0.2;')],
   timeDependent: (p) => usesTime(p.snippet),
-  help: 'Runs a VEX-style snippet (JavaScript syntax with @attributes) over points, primitives or once. Supports point()/nearpoints()/addpoint()/removeprim()/setpointattrib() etc. Spare parameters are read with ch("name").',
+  help: 'Runs a VEX snippet over points, vertices, primitives or once. Supports point()/nearpoints()/addpoint()/removeprim()/setpointattrib() etc. Spare parameters are read with ch("name").',
   cook(inputs, p, ctx) {
     const g = inputs[0].clone();
     const ch = (name: string) => ctx.parm(name);
@@ -472,7 +512,7 @@ defineSop({
       // run on a copy and keep results only for grouped elements
       const mask = groupMask(g, p.class, p.group, ctx.frame, ctx.time);
       const before = g.clone();
-      runSnippet(g, p.class, p.snippet, 'stmt', ctx.frame, ctx.time, { inputs, ch, dt: 1 / ctx.fps });
+      runSnippet(g, p.class, p.snippet, 'stmt', ctx.frame, ctx.time, { inputs, ch, dt: 1 / ctx.fps, warn: (m) => ctx.warn(m) });
       if (g.count(p.class) === before.count(p.class))
         for (const [k, a] of Object.entries(g.attribs(p.class))) {
           const b = before.attribs(p.class)[k];
@@ -481,7 +521,7 @@ defineSop({
         }
       return g;
     }
-    runSnippet(g, p.class, p.snippet, 'stmt', ctx.frame, ctx.time, { inputs, ch, dt: 1 / ctx.fps });
+    runSnippet(g, p.class, p.snippet, 'stmt', ctx.frame, ctx.time, { inputs, ch, dt: 1 / ctx.fps, warn: (m) => ctx.warn(m) });
     return g;
   },
 });
@@ -875,13 +915,25 @@ export function catmullClark(src: Geometry): Geometry {
       }
     }
   }
+  // shortcut: vertex attributes (uv …) subdivide linearly per face, not with Catmull-Clark weights; smooth interior uvs when seams can be told apart
+  const off = src.vertexOffsets(), vattrs = Object.entries(src.vertexAttribs).map(([k, a]) => [a, (out.vertexAttribs[k] = { ...a, data: [] as any[] }).data] as const);
+  const avgV = (ids: number[]) => {
+    for (const [a, d] of vattrs)
+      for (let t = 0; t < a.size; t++) {
+        if (a.type === 'string') { d.push(a.data[ids[0] * a.size + t]); continue; }
+        let sum = 0;
+        for (const i of ids) sum += a.data[i * a.size + t];
+        d.push(a.type === 'int' ? Math.round(sum / ids.length) : sum / ids.length);
+      }
+  };
   polys.forEach((f, fi) => {
-    const k = f.pts.length;
+    const k = f.pts.length, o = off[f.i], all = f.pts.map((_, i) => o + i);
     for (let i = 0; i < k; i++) {
       const v = f.pts[i], next = f.pts[(i + 1) % k], prev = f.pts[(i + k - 1) % k];
       const q = out.prims.push({ pts: [v, edges.get(key(v, next))!.idx, facePt[fi], edges.get(key(prev, v))!.idx], closed: true }) - 1;
       for (const [name, a] of Object.entries(src.primAttribs))
         for (let t = 0; t < a.size; t++) out.primAttribs[name].data[q * a.size + t] = a.data[f.i * a.size + t];
+      if (vattrs.length) avgV([o + i]), avgV([o + i, o + ((i + 1) % k)]), avgV(all), avgV([o + ((i + k - 1) % k), o + i]);
     }
   });
   return out;

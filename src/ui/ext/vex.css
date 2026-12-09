@@ -1,0 +1,19 @@
+/* VEX pack: function list dialog and code highlighting overlay */
+.vex-help { width: 640px; max-width: 90vw; }
+.vex-help input { width: 100%; box-sizing: border-box; }
+.vex-help ul { list-style: none; margin: 0; padding: 0; height: 52vh; overflow: auto; font: 12px/1.5 Consolas, ui-monospace, monospace; background: #1b1b1b; border: 1px solid #111; }
+.vex-help li { padding: 0 6px; white-space: pre; }
+.vex-help li:hover { background: #2a2a2a; }
+.vex-help .muted { color: #999; font-size: 11px; }
+
+.vex-edit { position: relative; width: 100%; }
+.vex-edit > pre { position: absolute; inset: 0; margin: 0; overflow: hidden; pointer-events: none; white-space: pre-wrap; overflow-wrap: break-word; box-sizing: border-box; border-color: transparent; border-style: solid; color: #e8e8e8; background: #1b1b1b; }
+.vex-edit > textarea { position: relative; display: block; background: transparent !important; color: transparent !important; caret-color: #e8e8e8; }
+.vex-edit > textarea::selection { background: rgba(120, 160, 255, 0.35); }
+.vx-k { color: #e0a0ff; }
+.vx-t { color: #6fc3ff; }
+.vx-at { color: #ffcf6a; }
+.vx-s { color: #9fdc8a; }
+.vx-n { color: #f59f7a; }
+.vx-c { color: #7c8a7c; font-style: italic; }
+.vx-f { color: #8ee0d8; }
