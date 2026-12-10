@@ -2,34 +2,52 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
-import type { App } from '../../app.ts';
+import { prefs, type App } from '../../app.ts';
 import type { Geometry } from '../../core/geometry.ts';
 import { composeSRT, defKey, registry, type Node, type ParmValue } from '../../core/scene.ts';
 import { formDialog } from '../dialog.ts';
-import { download, drag, h, isTyping } from '../dom.ts';
+import { download, drag, h, isTyping, pickFile } from '../dom.ts';
 import { showMenu, type MenuItem } from '../menu.ts';
 import { registerPane } from '../panes.ts';
 import { appendToObject } from '../shelf_registry.ts';
 import { edgePattern } from '../../geo2/topo.ts';
 import { viewportHooks, type DrawContext } from '../viewport_hooks.ts';
-import { buildObjects, disposeTree, EDGE_KEY, type DisplayOpts, type PickData, type Shading } from '../viewport/build.ts';
+import { BuildCache, buildObjects, disposeTree, EDGE_KEY, lineMaterial, type DisplayOpts, type PickData, type Shading } from '../viewport/build.ts';
 import { recordFlipbook } from '../viewport/flipbook.ts';
-import { BACKGROUNDS, gradientTexture, makeGrid, type Plane } from '../viewport/look.ts';
-import { drawLabels, drawTriad, type Rect } from '../viewport/overlay.ts';
-import { buildHighlight, compactPattern, pickComponents, project, selectionPoints, type CompMode, type PickRegion } from '../viewport/select.ts';
+import { handleSpec, uniformFactor, type HandleSpec } from '../viewport/handles.ts';
+import { AOView, BACKGROUNDS, gradientTexture, imageFileURL, imageOf, makeGrid, type Plane } from '../viewport/look.ts';
+import { drawLabels, drawLegend, drawTag, drawTriad, type Rect } from '../viewport/overlay.ts';
+import { showRadial, type RadialItem } from '../viewport/radial.ts';
+import { buildHighlight, compactPattern, nearestPoint, pickComponents, project, selectionBounds, selectionPoints, type CompMode, type PickRegion } from '../viewport/select.ts';
+import { attribNames, attribScalar, findAttrib, formatValue, RAMPS } from '../viewport/vis.ts';
 import './sceneview.css';
 
 type Kind = 'persp' | 'top' | 'front' | 'right';
-type Tool = 'select' | 'move' | 'rotate' | 'scale' | 'handle' | 'view';
+type Tool = 'select' | 'move' | 'rotate' | 'scale' | 'handle' | 'view' | 'measure';
 type SelMode = 'objects' | CompMode;
-type Opts = DisplayOpts & { grid: boolean; gridSize: number; gridSpacing: number; ghost: boolean; showGuides: boolean; sceneLights: boolean; ptNums: boolean; primNums: boolean; bg: string };
+type Snap = 'off' | 'grid' | 'points';
+type Opts = DisplayOpts & {
+  grid: boolean; gridSize: number; gridSpacing: number; ghost: boolean; showGuides: boolean; sceneLights: boolean; ptNums: boolean; primNums: boolean; bg: string;
+  ao: boolean; snap: Snap; marker: string;
+};
 type Drawn = { obj: Node; geo: Geometry; group: THREE.Group; pick: PickData; ghost: boolean };
+/** A saved view (scene.extras.viewport.bookmarks). */
+type Bookmark = { kind: Kind; pos: number[]; target: number[]; up: number[]; zoom: number };
+/** Scene View data saved with the scene: reference images (data URLs) per view and view bookmarks. */
+type Extras = { images?: Partial<Record<Kind, string>>; bookmarks?: Record<string, Bookmark> };
+type SnapSource = { P: Float32Array; m: THREE.Matrix4 };
 
 const KINDS: Kind[] = ['persp', 'top', 'front', 'right'];
 const PLANE: Record<Kind, Plane> = { persp: 'xz', top: 'xz', front: 'xy', right: 'yz' };
-const SHADING_LABEL: Record<Shading, string> = { smoothwire: 'Smooth Wire Shaded', smooth: 'Smooth Shaded', wire: 'Wireframe', flat: 'Flat Shaded' };
+const SHADINGS: Shading[] = ['smoothwire', 'smooth', 'wire', 'flat', 'flatwire', 'hidden', 'matcap'];
+const SHADING_LABEL: Record<Shading, string> = {
+  smoothwire: 'Smooth Wire Shaded', smooth: 'Smooth Shaded', wire: 'Wireframe', flat: 'Flat Shaded', flatwire: 'Flat Wire Shaded', hidden: 'Hidden Line', matcap: 'Matcap',
+};
+const SNAP_LABEL: Record<Snap, string> = { off: 'Snap Off', grid: 'Grid Snap', points: 'Point Snap' };
+const COMPS = ['value / length', 'x', 'y', 'z', 'w'];
 const LABEL_BUDGET = 3000;
 const SEL_COLOR = 0xffd23a;
+const BOOKMARKS = 6;
 
 const svg = (body: string) =>
   `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">${body}</svg>`;
@@ -40,6 +58,7 @@ const ICON: Record<string, string> = {
   scale: svg('<rect x="3.5" y="10.5" width="10" height="10"/><path d="M11 13l9-9M14 4h6v6"/>'),
   handle: svg('<circle cx="12" cy="12" r="3"/><path d="M12 3v5M12 16v5M3 12h5M16 12h5"/><circle cx="12" cy="12" r="8.5" stroke-dasharray="2 3"/>'),
   view: svg('<path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>'),
+  measure: svg('<path d="M3 16L16 3l5 5L8 21z"/><path d="M7 12l2 2M10 9l2 2M13 6l2 2"/>'),
   objects: svg('<path d="M4 8l8-4 8 4v8l-8 4-8-4z"/><path d="M4 8l8 4 8-4M12 12v8"/>'),
   points: svg('<circle cx="6" cy="17" r="1.8" fill="currentColor"/><circle cx="12" cy="7" r="1.8" fill="currentColor"/><circle cx="18" cy="15" r="1.8" fill="currentColor"/>'),
   edges: svg('<path d="M5 18L12 6l7 12z" stroke-width="2.2"/>'),
@@ -48,14 +67,22 @@ const ICON: Record<string, string> = {
   smooth: svg('<circle cx="12" cy="12" r="8" fill="currentColor" fill-opacity=".6"/>'),
   wire: svg('<circle cx="12" cy="12" r="8"/><ellipse cx="12" cy="12" rx="8" ry="3"/><ellipse cx="12" cy="12" rx="3" ry="8"/>'),
   flat: svg('<path d="M12 4l7 4v8l-7 4-7-4V8z" fill="currentColor" fill-opacity=".4"/><path d="M12 4v8l7 4M12 12l-7 4"/>'),
+  flatwire: svg('<path d="M12 4l7 4v8l-7 4-7-4V8z" fill="currentColor" fill-opacity=".4"/><path d="M5 8l7 4 7-4M12 12v8"/>'),
+  hidden: svg('<path d="M12 4l7 4v8l-7 4-7-4V8z"/><path d="M5 8l7 4 7-4M12 12v8"/>'),
+  matcap: svg('<circle cx="12" cy="12" r="8" fill="currentColor" fill-opacity=".25"/><circle cx="9.5" cy="9.5" r="2.6" fill="currentColor" fill-opacity=".85" stroke="none"/>'),
+  xray: svg('<rect x="4" y="7" width="11" height="11" fill="currentColor" fill-opacity=".15"/><rect x="9" y="3.5" width="11" height="11" stroke-dasharray="2 1.6"/>'),
   ptnum: svg('<circle cx="5.5" cy="18" r="1.8" fill="currentColor"/><text x="8.5" y="14" font-size="10" font-family="sans-serif" fill="currentColor" stroke="none">12</text>'),
   primnum: svg('<path d="M2.5 20l5.5-9 5.5 9z" fill="currentColor" fill-opacity=".45"/><text x="13" y="11" font-size="10" font-family="sans-serif" fill="currentColor" stroke="none">7</text>'),
   normals: svg('<path d="M3 19h18M8 19V8M8 8l-2.5 2.5M8 8l2.5 2.5M16 19V8M16 8l-2.5 2.5M16 8l2.5 2.5"/>'),
+  vis: svg('<rect x="3" y="16" width="18" height="4" rx="1" fill="currentColor" fill-opacity=".35"/><path d="M5 12l4-5 3 3 6-6"/>'),
   grid: svg('<path d="M2 18l5-10h10l5 10z"/><path d="M9.7 8L8.3 18M14.3 8l1.4 10M4.5 13h15"/>'),
   ghost: svg('<rect x="3" y="8" width="10" height="10" stroke-dasharray="2 2"/><rect x="10" y="5" width="10" height="10" fill="currentColor" fill-opacity=".3"/>'),
   guides: svg('<rect x="3" y="7" width="12" height="10" rx="1"/><path d="M15 10l6-3v10l-6-3z"/>'),
   lights: svg('<circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2"/>'),
+  shadows: svg('<circle cx="10" cy="9" r="5" fill="currentColor" fill-opacity=".35"/><ellipse cx="14" cy="19" rx="7" ry="2" fill="currentColor" fill-opacity=".6" stroke="none"/>'),
+  ao: svg('<path d="M3 20h18M5 20V8h14v12"/><path d="M5 8l4 4h6l4-4M9 12v8M15 12v8" stroke-opacity=".55"/>'),
   backface: svg('<path d="M4 6l8-3v15l-8 3z" fill="currentColor" fill-opacity=".3"/><path d="M12 3l8 3v15l-8-3" stroke-dasharray="2 2"/>'),
+  snap: svg('<path d="M6 4v8a6 6 0 0 0 12 0V4h-4v8a2 2 0 0 1-4 0V4z"/><path d="M6 7.5h4M14 7.5h4"/>'),
   home: svg('<path d="M3 11l9-7 9 7"/><path d="M6 9.5V20h12V9.5"/>'),
   frame: svg('<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/><circle cx="12" cy="12" r="2.5"/>'),
   quad: svg('<rect x="3" y="3" width="8" height="8"/><rect x="13" y="3" width="8" height="8"/><rect x="3" y="13" width="8" height="8"/><rect x="13" y="13" width="8" height="8"/>'),
@@ -72,6 +99,10 @@ class View {
   ortho = new THREE.OrthographicCamera(-5, 5, 5, -5, -1000, 1000);
   controls: OrbitControls;
   lookThrough: Node | null = null;
+  /** Background (gradient, plus the reference image) and its cache key. */
+  bgTex: THREE.Texture | null = null;
+  bgKey = '';
+  ao: AOView | null = null;
   constructor(kind: Kind) {
     this.kind = kind;
     this.label = h('button', { className: 'vp-label', title: 'View and camera' });
@@ -98,12 +129,17 @@ export class SceneView {
   opts: Opts = {
     shading: 'smoothwire', points: false, normals: false, grid: true, gridSize: 20, gridSpacing: 1, ghost: true, showGuides: true, sceneLights: false,
     ptNums: false, primNums: false, pointSize: 5, wireOpacity: 0.45, ghostOpacity: 0.25, backface: false, bg: 'Gradient dark',
+    xray: false, shadows: false, ao: false, snap: 'off', colorVis: null, vecAttr: '', vecScale: 1, marker: '',
   };
+  /** Built buffers, reused between rebuilds while a geometry (uid) is unchanged. */
+  readonly cache = new BuildCache();
   private proxy = new THREE.Object3D();
   private content = new THREE.Group();
   private guides = new THREE.Group();
   private hilite = new THREE.Group();
   private sceneLights = new THREE.Group();
+  private measureGroup = new THREE.Group();
+  private measurePts: THREE.Vector3[] = [];
   private grids = new Map<Plane, THREE.LineSegments>();
   private hemi = new THREE.HemisphereLight(0xffffff, 0x2a2a2a, 1.2);
   private head = new THREE.DirectionalLight(0xffffff, 1.6);
@@ -126,31 +162,47 @@ export class SceneView {
   private spaceUsed = false;
   private rmb: [number, number] | null = null;
   private busy: { cancel: boolean } | null = null;
-  private bgKey = '';
   private gridKey = '';
+  /** Bounds of the drawn content (AO radius, shadow cameras). */
+  private bounds = new THREE.Sphere(new THREE.Vector3(), 5);
+  private mouse = { x: -1, y: -1 };
+  private radial: { release: () => void; close: () => void } | null = null;
+  /** Points to snap the handle to, captured when a point-snapping drag starts. */
+  private snapPts: SnapSource[] | null = null;
+  /** A locked parm was warned about during the current handle drag. */
+  private lockWarned = false;
+  private legend: { key: string; lo: number; hi: number } | null = null;
 
   constructor(host: HTMLElement, app: App) {
     this.app = app;
     this.lastCurrent = app.current;
+    this.applyPrefs();
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
     this.renderer.setPixelRatio(devicePixelRatio);
     this.views = KINDS.map((k) => new View(k));
     this.active = this.views[0];
     viewportHooks.camera = this.views[0].persp;
     viewportHooks.app = this.app;
-    this.overlay =h('canvas', { className: 'vp-overlay' });
+    this.overlay = h('canvas', { className: 'vp-overlay' });
     this.viewsEl = h('div', { className: 'vp-views' }, ...this.views.map((v) => v.el));
     this.info = h('div', { className: 'vp-info' });
     this.marquee = h('div', { className: 'vp-marquee', hidden: true });
     this.vp = h('div', { className: 'vp' }, this.renderer.domElement, this.overlay, this.viewsEl, this.info, this.marquee);
+    Object.assign(this.vp, { nfView: this }); // scripts and screenshot tests reach the view as document.querySelector('.vp').nfView
     host.append(this.toolsBar(), h('div', { className: 'vp-main' }, this.header(), this.vp), this.toolbar());
 
     this.gizmo = new TransformControls(this.active.persp, this.active.el);
     this.gizmo.addEventListener('dragging-changed', (e) => {
       for (const v of this.views) v.controls.enabled = !e.value && !v.lookThrough;
+      this.lockWarned = false;
+      // point snapping targets: everything drawn when the drag starts, except the object being moved
+      this.snapPts = e.value && this.opts.snap === 'points' ? this.drawn.filter((d) => d.obj !== this.gizmoNode).map((d) => ({ P: d.pick.P, m: d.group.matrix.clone() })) : null;
       if (!e.value) this.app.changed();
     });
-    this.gizmo.addEventListener('objectChange', () => this.applyGizmo());
+    this.gizmo.addEventListener('objectChange', () => {
+      this.snapProxy();
+      this.applyGizmo();
+    });
     this.gizmo.addEventListener('change', () => this.requestRender());
     for (const v of this.views) {
       v.controls.addEventListener('change', () => this.requestRender());
@@ -159,8 +211,9 @@ export class SceneView {
       this.setKind(v, v.kind);
     }
     this.setQuad(false);
-    this.scene.add(this.hemi, this.head, this.head.target, this.content, this.guides, this.hilite, this.sceneLights, this.proxy, this.gizmo.getHelper());
+    this.scene.add(this.hemi, this.head, this.head.target, this.content, this.guides, this.hilite, this.sceneLights, this.measureGroup, this.proxy, this.gizmo.getHelper());
     this.vp.addEventListener('pointerdown', (e) => this.onPointerDown(e), true);
+    this.vp.addEventListener('pointermove', (e) => ((this.mouse.x = e.clientX), (this.mouse.y = e.clientY)));
     this.vp.addEventListener('contextmenu', (e) => this.onContextMenu(e));
     this.ro = new ResizeObserver(() => this.requestRender());
     this.ro.observe(this.vp);
@@ -169,21 +222,29 @@ export class SceneView {
     this.off.push(() => window.removeEventListener('keyup', keyup));
     for (const evt of ['changed', 'frame', 'loaded', 'cwd'] as const) this.off.push(app.on(evt, () => this.rebuild()));
     this.off.push(app.on('selection', () => this.onSelection()));
+    this.off.push(prefs.onChange((k, v) => {
+      if (k === 'viewport.shading' && SHADINGS.includes(v as Shading)) this.opts.shading = v as Shading;
+      else if (k === 'viewport.pointSize') this.opts.pointSize = Number(v) || this.opts.pointSize;
+      else if (k === 'viewport.background' && String(v) in BACKGROUNDS) this.opts.bg = String(v);
+      else return;
+      this.rebuild();
+    }));
     this.rebuild();
   }
 
   dispose(): void {
     if (this.busy) this.busy.cancel = true;
+    this.radial?.close();
     if (viewportHooks.camera === this.views[0].persp) viewportHooks.camera = null;
     this.off.forEach((f) => f());
     cancelAnimationFrame(this.raf);
     this.ro.disconnect();
-    for (const v of this.views) v.controls.dispose();
+    for (const v of this.views) v.controls.dispose(), v.ao?.dispose(), v.bgTex?.dispose();
     this.gizmo.detach();
     this.gizmo.dispose();
-    for (const g of [this.content, this.guides, this.hilite]) disposeTree(g);
+    for (const g of [this.content, this.guides, this.hilite, this.measureGroup]) disposeTree(g);
+    this.cache.clear();
     for (const g of this.grids.values()) g.geometry.dispose(), (g.material as THREE.Material).dispose();
-    (this.scene.background as THREE.Texture | null)?.dispose();
     this.renderer.dispose();
   }
 
@@ -199,6 +260,14 @@ export class SceneView {
     });
   }
 
+  /** Viewport preferences (Edit > Preferences): default shading, point size and background. */
+  private applyPrefs(): void {
+    const s = prefs.get('viewport.shading') as Shading, bg = prefs.get('viewport.background');
+    if (SHADINGS.includes(s)) this.opts.shading = s;
+    if (bg in BACKGROUNDS) this.opts.bg = bg;
+    this.opts.pointSize = prefs.get('viewport.pointSize') || this.opts.pointSize;
+  }
+
   // ------------------------------------------------------------------------------------ rendering
 
   /** Renders every visible view into its rectangle of the shared canvas, then the 2D overlay. */
@@ -207,7 +276,7 @@ export class SceneView {
     if (!W || !H) return;
     const r = this.renderer, size = r.getSize(new THREE.Vector2());
     if (size.x !== W || size.y !== H) r.setSize(W, H);
-    this.updateBackdrop();
+    this.updateGrids();
     r.setScissorTest(false);
     r.setClearColor(0x151515);
     r.clear();
@@ -231,33 +300,45 @@ export class SceneView {
       this.head.position.set(0.5, 1, 0).applyMatrix4(cam.matrixWorld);
       this.head.target.position.set(0, 0, -1).applyMatrix4(cam.matrixWorld);
       this.gizmo.camera = cam; // sizes the handle for this view
-      r.render(this.scene, cam);
+      this.scene.background = this.backdrop(v, Math.round(rc.w), Math.round(rc.h));
+      if (this.opts.ao) (v.ao ??= new AOView(r, this.scene, cam)).render(cam, rc.w, rc.h, Math.max(0.02, this.bounds.radius * 0.04));
+      else r.render(this.scene, cam);
     }
     r.setScissorTest(false);
     this.gizmo.camera = this.active.camera;
     this.drawOverlay(rects, W, H);
   }
 
-  private updateBackdrop(): void {
-    const o = this.opts, light = o.bg === 'Gradient light';
-    if (this.bgKey !== o.bg) {
-      (this.scene.background as THREE.Texture | null)?.dispose();
-      this.scene.background = gradientTexture(BACKGROUNDS[o.bg] ?? BACKGROUNDS['Gradient dark']);
-      this.bgKey = o.bg;
-    }
-    const key = `${o.gridSize}/${o.gridSpacing}/${light}`;
+  private updateGrids(): void {
+    const o = this.opts, key = `${o.gridSize}/${o.gridSpacing}/${o.bg === 'Gradient light'}`;
     if (this.gridKey === key) return;
     for (const g of this.grids.values()) this.scene.remove(g), g.geometry.dispose(), (g.material as THREE.Material).dispose();
     for (const p of ['xz', 'xy', 'yz'] as const) {
-      const g = makeGrid(p, o.gridSize, o.gridSpacing, light);
+      const g = makeGrid(p, o.gridSize, o.gridSpacing, o.bg === 'Gradient light');
       this.grids.set(p, g);
       this.scene.add(g);
     }
     this.gridKey = key;
   }
 
+  /**
+   * Background of one view: the gradient, with the view's reference image fitted on top when it has one.
+   * shortcut: the image is fixed to the screen; ortho views don't pan/zoom it with the grid (place it in world space for blueprints).
+   */
+  private backdrop(v: View, w: number, h: number): THREE.Texture {
+    const url = this.extras().images?.[v.kind], colors = BACKGROUNDS[this.opts.bg] ?? BACKGROUNDS['Gradient dark'];
+    const img = url ? imageOf(url, () => this.requestRender()) : undefined, ok = !!img?.complete && !!img.naturalWidth;
+    const key = ok ? `${this.opts.bg}|${url!.length}:${url!.slice(-24)}|${w}x${h}` : this.opts.bg;
+    if (v.bgKey !== key || !v.bgTex) {
+      v.bgTex?.dispose();
+      v.bgTex = ok ? gradientTexture(colors, img, w, h) : gradientTexture(colors);
+      v.bgKey = key;
+    }
+    return v.bgTex;
+  }
+
   private drawOverlay(rects: [View, Rect][], W: number, H: number): void {
-    const c = this.overlay, dpr = devicePixelRatio;
+    const c = this.overlay, dpr = devicePixelRatio, o = this.opts;
     if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) {
       c.width = Math.round(W * dpr);
       c.height = Math.round(H * dpr);
@@ -266,19 +347,35 @@ export class SceneView {
     const g = c.getContext('2d')!;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, W, H);
-    const cur = this.currentObject();
+    const cur = this.currentObject(), cv = o.colorVis;
     for (const [v, rc] of rects) {
       drawTriad(g, v.camera, rc.x + 30, rc.y + rc.h - 30);
-      if (!this.opts.ptNums && !this.opts.primNums) continue;
+      if (cv && this.legend) drawLegend(g, rc, RAMPS[cv.ramp] ?? RAMPS['Infra-red'], this.legend.lo, this.legend.hi, cv.attr + (cv.comp >= 0 ? '.' + 'xyzw'[cv.comp] : ''));
+      this.drawMeasure(g, v, rc);
+      if (!o.ptNums && !o.primNums && !o.marker) continue;
       g.save();
       g.beginPath();
       g.rect(rc.x, rc.y, rc.w, rc.h);
       g.clip();
       let budget = LABEL_BUDGET;
-      for (const d of this.drawn)
-        if (!d.ghost && (!cur || d.obj === cur) && budget > 0) budget -= drawLabels(g, d.pick, d.group.matrix, v.camera, rc, this.opts.ptNums, this.opts.primNums, budget);
+      for (const d of this.drawn) {
+        if (d.ghost || (cur && d.obj !== cur) || budget <= 0) continue;
+        if (o.ptNums || o.primNums) budget -= drawLabels(g, d.pick, d.group.matrix, v.camera, rc, o.ptNums, o.primNums, budget);
+        // shortcut: text markers for point and prim attributes only (vertex attributes have no marker position yet)
+        const f = o.marker ? findAttrib(d.geo, o.marker, () => true) : null;
+        if (f && f.cls !== 'vertex' && budget > 0) budget -= drawLabels(g, d.pick, d.group.matrix, v.camera, rc, f.cls === 'point', f.cls === 'prim', budget, (i) => formatValue(f.a, i), '#c6f59a');
+      }
       g.restore();
     }
+  }
+
+  private drawMeasure(g: CanvasRenderingContext2D, v: View, rc: Rect): void {
+    const [a, b] = this.measurePts;
+    if (!a || !b) return;
+    const m = a.clone().add(b).multiplyScalar(0.5).project(v.camera);
+    if (m.z > 1) return;
+    const d = [b.x - a.x, b.y - a.y, b.z - a.z].map((x) => +x.toFixed(3));
+    drawTag(g, `${+a.distanceTo(b).toPrecision(5)}   Δ ${d.join(', ')}`, rc.x + ((m.x + 1) / 2) * rc.w, rc.y + ((1 - m.y) / 2) * rc.h - 14);
   }
 
   // ------------------------------------------------------------------------------------ toolbars
@@ -305,17 +402,20 @@ export class SceneView {
     const tool = (t: Tool, title: string) => this.button(ICON[t], title, () => this.tool === t, () => this.setTool(t));
     return h('div', { className: 'vp-toolbar vp-tools', role: 'toolbar', 'aria-label': 'Tools' },
       tool('select', 'Select (S)'), tool('move', 'Move (T)'), tool('rotate', 'Rotate (R)'), tool('scale', 'Scale (E)'),
-      h('div', { className: 'tb-sep' }), tool('handle', 'Handle (Enter)'), tool('view', 'View (Esc)'));
+      h('div', { className: 'tb-sep' }), tool('handle', 'Handle (Enter): parameter handles of the selected node'), tool('view', 'View (Esc)'),
+      h('div', { className: 'tb-sep' }), tool('measure', 'Measure: click two points'));
   }
 
-  /** Top bar: selection modes (inside SOP networks), quad view, flipbook and display options. */
+  /** Top bar: selection modes (inside SOP networks), snapping, quad view, flipbook and display options. */
   private header(): HTMLElement {
     const modes = h('div', { className: 'vp-selmodes', role: 'group', 'aria-label': 'Selection mode' });
     const names = { objects: 'Objects', points: 'Points', edges: 'Edges', prims: 'Primitives' };
     (['objects', 'points', 'edges', 'prims'] as const).forEach((m, i) =>
       modes.append(this.button(ICON[m], `Select ${names[m]} (${i + 1})`, () => this.selMode === m, () => this.setSelMode(m), names[m])));
     this.syncs.push(() => (modes.hidden = !this.currentObject()));
-    return h('div', { className: 'vp-header' }, modes, h('div', { className: 'vp-spacer' }),
+    const snap = this.button(ICON.snap, 'Handle snapping (X): off, grid or points', () => this.opts.snap !== 'off', (e) => showMenu(this.snapMenu(), e.clientX, e.clientY), SNAP_LABEL.off);
+    this.syncs.push(() => (snap.querySelector('span')!.textContent = SNAP_LABEL[this.opts.snap]));
+    return h('div', { className: 'vp-header' }, modes, h('div', { className: 'vp-spacer' }), snap,
       this.button(ICON.quad, 'Quad view (B)', () => this.quad, () => this.setQuad(!this.quad)),
       this.button(ICON.flipbook, 'Flipbook', () => !!this.busy, (e) => this.flipbookMenu(e), 'Flipbook'),
       this.button(ICON.options, 'Display options (D)', () => false, () => void this.displayOptions()));
@@ -323,20 +423,24 @@ export class SceneView {
 
   /** Right toolbar: display options. */
   private toolbar(): HTMLElement {
-    const o = this.opts, re = (f: () => void) => () => (f(), this.rebuild());
-    const shade = (s: Shading, title: string) => this.button(ICON[s], title, () => o.shading === s, re(() => (o.shading = s)));
+    const o = this.opts, re = (f: () => void) => () => (f(), this.rebuild()), rr = (f: () => void) => () => (f(), this.requestRender());
+    const shade = this.button(ICON[o.shading], 'Shading mode (C: display radial menu)', () => false, (e) => showMenu(this.shadingMenu(), e.clientX, e.clientY));
+    this.syncs.push(() => ((shade.innerHTML = ICON[o.shading]), (shade.title = `Shading: ${SHADING_LABEL[o.shading]} (C: display radial menu)`)));
     return h('div', { className: 'vp-toolbar', role: 'toolbar', 'aria-label': 'Display options' },
-      shade('smoothwire', 'Smooth wire shaded'), shade('smooth', 'Smooth shaded'), shade('wire', 'Wireframe (W)'), shade('flat', 'Flat shaded'),
+      shade, this.button(ICON.xray, 'X-ray: see-through surfaces', () => !!o.xray, re(() => (o.xray = !o.xray))),
       h('div', { className: 'tb-sep' }),
       this.button(ICON.points, 'Display points', () => o.points, re(() => (o.points = !o.points))),
-      this.button(ICON.ptnum, 'Point numbers', () => o.ptNums, () => ((o.ptNums = !o.ptNums), this.requestRender())),
-      this.button(ICON.primnum, 'Primitive numbers', () => o.primNums, () => ((o.primNums = !o.primNums), this.requestRender())),
+      this.button(ICON.ptnum, 'Point numbers', () => o.ptNums, rr(() => (o.ptNums = !o.ptNums))),
+      this.button(ICON.primnum, 'Primitive numbers', () => o.primNums, rr(() => (o.primNums = !o.primNums))),
       this.button(ICON.normals, 'Display normals', () => o.normals, re(() => (o.normals = !o.normals))),
+      this.button(ICON.vis, 'Visualizers: color by attribute, vectors, text markers', () => !!(o.colorVis || o.vecAttr || o.marker), () => void this.visualizers()),
       h('div', { className: 'tb-sep' }),
-      this.button(ICON.grid, 'Grid', () => o.grid, () => ((o.grid = !o.grid), this.requestRender())),
+      this.button(ICON.grid, 'Grid', () => o.grid, rr(() => (o.grid = !o.grid))),
       this.button(ICON.ghost, 'Ghost other objects', () => o.ghost, re(() => (o.ghost = !o.ghost))),
       this.button(ICON.guides, 'Show lights and cameras', () => o.showGuides, re(() => (o.showGuides = !o.showGuides))),
       this.button(ICON.lights, 'Use scene lights', () => o.sceneLights, re(() => (o.sceneLights = !o.sceneLights))),
+      this.button(ICON.shadows, 'Shadows from scene lights', () => !!o.shadows, re(() => this.toggleShadows())),
+      this.button(ICON.ao, 'Ambient occlusion', () => o.ao, rr(() => (o.ao = !o.ao))),
       this.button(ICON.backface, 'Tint back faces', () => o.backface, re(() => (o.backface = !o.backface))),
       h('div', { className: 'tb-sep' }),
       this.button(ICON.home, 'Home all (H)', () => false, () => this.frame()),
@@ -346,17 +450,86 @@ export class SceneView {
   private syncUI(): void {
     for (const f of this.syncs) f();
     this.vp.dataset.tool = this.tool;
-    for (const v of this.views) v.label.replaceChildren(h('b', {}, (v.lookThrough ? v.lookThrough.name : v.kind + '1') + ' ▾'), h('span', {}, SHADING_LABEL[this.opts.shading]));
+    const shading = SHADING_LABEL[this.opts.shading] + (this.opts.xray ? ' · X-ray' : '');
+    for (const v of this.views) v.label.replaceChildren(h('b', {}, (v.lookThrough ? v.lookThrough.name : v.kind + '1') + ' ▾'), h('span', {}, shading));
+  }
+
+  private shadingMenu(): MenuItem[] {
+    const o = this.opts;
+    return [
+      ...SHADINGS.map((s) => ({ label: SHADING_LABEL[s], checked: o.shading === s, action: () => ((o.shading = s), this.rebuild()) })),
+      '-',
+      { label: 'X-ray', checked: !!o.xray, action: () => ((o.xray = !o.xray), this.rebuild()) },
+    ];
+  }
+
+  private snapMenu(): MenuItem[] {
+    return (['off', 'grid', 'points'] as const).map((s) => ({ label: SNAP_LABEL[s], checked: this.opts.snap === s, action: () => this.setSnap(s) }));
+  }
+
+  private setSnap(s: Snap): void {
+    this.opts.snap = s;
+    this.updateGizmo();
+    this.syncUI();
+  }
+
+  private toggleShadows(): void {
+    this.opts.shadows = !this.opts.shadows;
+    if (this.opts.shadows && !this.app.scene.objects().some((n) => n.def.type === 'hlight')) this.app.status('Shadows come from light objects: add a light (Lights and Cameras shelf)', 'warn');
+  }
+
+  /** C: Houdini-style radial menu with shading modes and display toggles. */
+  private displayRadial(): RadialItem[] {
+    const o = this.opts, re = (f: () => void) => () => (f(), this.rebuild()), rr = (f: () => void) => () => (f(), this.syncUI(), this.requestRender());
+    return [
+      { label: 'Shading', sub: () => [...SHADINGS.map((s) => ({ label: SHADING_LABEL[s], checked: o.shading === s, action: re(() => (o.shading = s)) })), { label: 'X-ray', checked: !!o.xray, action: re(() => (o.xray = !o.xray)) }] },
+      { label: 'Points', checked: o.points, action: re(() => (o.points = !o.points)) },
+      { label: 'Point Numbers', checked: o.ptNums, action: rr(() => (o.ptNums = !o.ptNums)) },
+      { label: 'Prim Numbers', checked: o.primNums, action: rr(() => (o.primNums = !o.primNums)) },
+      { label: 'Normals', checked: o.normals, action: re(() => (o.normals = !o.normals)) },
+      {
+        label: 'Lighting', sub: () => [
+          { label: 'Scene Lights', checked: o.sceneLights, action: re(() => (o.sceneLights = !o.sceneLights)) },
+          { label: 'Shadows', checked: !!o.shadows, action: re(() => this.toggleShadows()) },
+          { label: 'Ambient Occlusion', checked: o.ao, action: rr(() => (o.ao = !o.ao)) },
+          { label: 'Tint Back Faces', checked: o.backface, action: re(() => (o.backface = !o.backface)) },
+        ],
+      },
+      { label: 'Visualizers…', checked: !!(o.colorVis || o.vecAttr || o.marker), action: () => void this.visualizers() },
+      {
+        label: 'Guides', sub: () => [
+          { label: 'Grid', checked: o.grid, action: rr(() => (o.grid = !o.grid)) },
+          { label: 'Ghost Other Objects', checked: o.ghost, action: re(() => (o.ghost = !o.ghost)) },
+          { label: 'Lights and Cameras', checked: o.showGuides, action: re(() => (o.showGuides = !o.showGuides)) },
+        ],
+      },
+    ];
+  }
+
+  private openRadial(items: RadialItem[]): void {
+    this.radial?.close();
+    const b = this.vp.getBoundingClientRect(), inside = this.mouse.x >= b.left && this.mouse.x <= b.right && this.mouse.y >= b.top && this.mouse.y <= b.bottom;
+    this.radial = showRadial(items, inside ? this.mouse.x : b.left + b.width / 2, inside ? this.mouse.y : b.top + b.height / 2);
   }
 
   private cameraMenu(v: View): MenuItem[] {
-    const cams = this.app.scene.objects().filter((n) => n.def.type === 'cam');
+    const objs = this.app.scene.objects(), cams = objs.filter((n) => n.def.type === 'cam'), lights = objs.filter((n) => n.def.type === 'hlight');
+    const look = (c: Node) => ({ label: c.path(), checked: v.lookThrough === c, action: () => ((v.lookThrough = c), this.rebuild()) });
+    const marks = this.extras().bookmarks ?? {}, slots = Array.from({ length: BOOKMARKS }, (_, i) => String(i + 1));
+    const mark = (s: string) => `Bookmark ${s}` + (marks[s] ? ` (${marks[s].kind})` : '');
     return [
       ...KINDS.map((k, i) => ({ label: k[0].toUpperCase() + k.slice(1), key: `Space+${i + 1}`, checked: !v.lookThrough && v.kind === k, action: () => this.setKind(v, k) })),
       '-',
-      ...(cams.length ? cams.map((c) => ({ label: c.path(), checked: v.lookThrough === c, action: () => ((v.lookThrough = c), this.rebuild()) })) : [{ label: 'No cameras', disabled: true }]),
+      ...(cams.length ? cams.map(look) : [{ label: 'No cameras', disabled: true }]),
+      { label: 'Look Through Light', submenu: lights.length ? lights.map(look) : [{ label: 'No lights', disabled: true }] },
       '-',
       { label: 'New Camera from View', action: () => this.cameraFromView(v) },
+      { label: 'Save View', submenu: slots.map((s) => ({ label: mark(s), action: () => this.saveView(v, s) })) },
+      { label: 'Restore View', submenu: slots.map((s) => ({ label: mark(s), disabled: !marks[s], action: () => this.restoreView(v, s) })) },
+      '-',
+      { label: `Background Image (${v.kind})…`, action: () => void this.pickBackground(v) },
+      { label: 'Clear Background Image', disabled: !this.extras().images?.[v.kind], action: () => this.setBackground(v.kind, null) },
+      '-',
       { label: 'Quad View', key: 'B', checked: this.quad, action: () => this.setQuad(!this.quad) },
       { label: 'Display Options…', key: 'D', action: () => void this.displayOptions() },
     ];
@@ -365,6 +538,7 @@ export class SceneView {
   // ------------------------------------------------------------------------------------ views
 
   setKind(v: View, kind: Kind): void {
+    if (v.lookThrough) v.persp.fov = 45;
     v.kind = kind;
     v.lookThrough = null;
     const t = v.controls.target;
@@ -407,53 +581,111 @@ export class SceneView {
     this.app.changed();
   }
 
+  /** Puts the view's camera where a camera or light object is (cameras use their lens, spot lights their cone). */
   private applyLookThrough(v: View): void {
     const cam = v.lookThrough;
     if (!cam) return;
     const sc = this.app.scene;
     if (!sc.nodesById.has(cam.id)) return this.setKind(v, v.kind);
     sc.worldTransform(cam).decompose(v.persp.position, v.persp.quaternion, new THREE.Vector3());
-    const ap = sc.parm(cam, 'aperture'), fl = sc.parm(cam, 'focal'), asp = sc.parm(cam, 'resx') / Math.max(1, sc.parm(cam, 'resy'));
-    v.persp.fov = (2 * Math.atan(ap / asp / 2 / fl) * 180) / Math.PI;
+    if (cam.def.type === 'cam') {
+      const ap = sc.parm(cam, 'aperture'), fl = sc.parm(cam, 'focal'), asp = sc.parm(cam, 'resx') / Math.max(1, sc.parm(cam, 'resy'));
+      v.persp.fov = (2 * Math.atan(ap / asp / 2 / fl) * 180) / Math.PI;
+    } else v.persp.fov = sc.parm(cam, 'light_type') === 'spot' ? Math.min(170, Math.max(1, sc.parm(cam, 'coneangle'))) : 45;
     v.persp.updateProjectionMatrix();
     v.controls.object = v.persp;
     v.controls.enabled = false;
     if (v === this.active) this.gizmo.camera = v.persp;
   }
 
-  /** Frames everything (H) or the selection (F: components, else the current / selected objects) in the active view. */
+  /** Frames everything (H) or the selection (F: components, else the current / selected objects and guides) in the active view. */
   frame(selectedOnly = false): void {
-    const v = this.active, box = new THREE.Box3(), p = new THREE.Vector3();
+    const v = this.active, box = new THREE.Box3();
     this.scene.updateMatrixWorld();
     if (selectedOnly) {
       const d = this.curDrawn();
-      if (d && this.comp.ids.size && this.selMode !== 'objects')
-        for (const i of selectionPoints(d.geo.prims, this.selMode, this.comp.ids)) box.expandByPoint(p.fromArray(d.pick.P, i * 3).applyMatrix4(d.group.matrix));
-      else for (const x of this.drawn) if (x.obj === this.currentObject() || this.app.selection.includes(x.obj)) box.expandByObject(x.group);
+      if (d && this.comp.ids.size && this.selMode !== 'objects') selectionBounds(d.pick, d.geo.prims, this.selMode, this.comp.ids, d.group.matrix, box);
+      else {
+        for (const x of this.drawn) if (x.obj === this.currentObject() || this.app.selection.includes(x.obj)) box.expandByObject(x.group);
+        for (const g of this.guides.children) if (this.app.selection.includes(g.userData.node)) box.expandByObject(g);
+      }
     }
     if (box.isEmpty()) box.expandByObject(this.content);
     if (box.isEmpty()) return;
-    const center = box.getCenter(new THREE.Vector3()), size = box.getSize(new THREE.Vector3()).length() || 1;
+    const s = box.getBoundingSphere(new THREE.Sphere()), rad = Math.max(s.radius, 1e-4);
     if (v.lookThrough) this.setKind(v, v.kind);
-    const ctl = v.controls, cam = v.camera;
+    const ctl = v.controls, cam = v.camera, aspect = v.persp.aspect || 1;
     if (v.kind === 'persp') {
+      // fit the bounding sphere in the narrower of the two fields of view
+      const fov = (v.persp.fov * Math.PI) / 180, fit = Math.min(fov, 2 * Math.atan(Math.tan(fov / 2) * aspect));
       const dir = cam.position.clone().sub(ctl.target).normalize();
-      cam.position.copy(center).addScaledVector(dir, size * 1.2 + 0.5);
+      cam.position.copy(s.center).addScaledVector(dir, (rad / Math.sin(fit / 2)) * 1.05);
+      v.persp.near = Math.min(0.01, rad / 100);
+      v.persp.far = Math.max(5000, rad * 100);
     } else {
-      cam.position.add(center.clone().sub(ctl.target)); // keep the ortho view axis
-      v.ortho.zoom = 10 / size;
+      cam.position.add(s.center.clone().sub(ctl.target)); // keep the ortho view axis
+      v.ortho.zoom = Math.min(10, 10 * aspect) / (rad * 2.1);
       v.ortho.updateProjectionMatrix();
     }
-    ctl.target.copy(center);
+    ctl.target.copy(s.center);
     ctl.update();
     this.requestRender();
+  }
+
+  private extras(): Extras {
+    return (this.app.scene.extras.viewport ?? {}) as Extras;
+  }
+  /** Edits scene.extras.viewport (a fresh object, so undo snapshots stay intact) and records an undo step. */
+  private editExtras(f: (x: Extras) => void): void {
+    const x: Extras = { ...this.extras() };
+    f(x);
+    this.app.scene.extras.viewport = x;
+    this.app.changed();
+  }
+
+  private saveView(v: View, slot: string): void {
+    const cam = v.camera;
+    this.editExtras((x) => (x.bookmarks = { ...x.bookmarks, [slot]: { kind: v.kind, pos: cam.position.toArray(), target: v.controls.target.toArray(), up: cam.up.toArray(), zoom: v.ortho.zoom } }));
+    this.app.status(`Saved view bookmark ${slot}`);
+  }
+
+  private restoreView(v: View, slot: string): void {
+    const b = this.extras().bookmarks?.[slot];
+    if (!b) return;
+    this.setKind(v, b.kind);
+    v.camera.position.fromArray(b.pos);
+    v.camera.up.fromArray(b.up);
+    v.controls.target.fromArray(b.target);
+    v.ortho.zoom = b.zoom;
+    v.ortho.updateProjectionMatrix();
+    v.controls.update();
+    this.requestRender();
+  }
+
+  private async pickBackground(v: View): Promise<void> {
+    const f = await pickFile('image/*');
+    if (!f) return;
+    try {
+      this.setBackground(v.kind, await imageFileURL(f));
+    } catch (err) {
+      this.app.status(`Could not read ${f.name}: ${(err as Error).message}`, 'error');
+    }
+  }
+
+  private setBackground(kind: Kind, url: string | null): void {
+    this.editExtras((x) => {
+      x.images = { ...x.images };
+      if (url) x.images[kind] = url;
+      else delete x.images[kind];
+    });
   }
 
   // ------------------------------------------------------------------------------------ tools, keys, pointer
 
   setTool(t: Tool): void {
     this.tool = t;
-    if (t === 'move' || t === 'rotate' || t === 'scale') this.gizmo.setMode(t === 'move' ? 'translate' : t);
+    if (t !== 'measure' && this.measurePts.length) (this.measurePts = []), this.updateMeasure();
+    if (t === 'measure') this.app.status('Measure: click two points (clicks snap to geometry points within 10 px)');
     this.updateGizmo();
     this.syncUI();
     this.requestRender();
@@ -504,6 +736,12 @@ export class SceneView {
         this.opts.shading = this.opts.shading === 'wire' ? 'smoothwire' : 'wire';
         this.rebuild();
         return true;
+      case 'c':
+        if (!e.repeat) this.openRadial(this.displayRadial());
+        return true;
+      case 'x':
+        if (!e.repeat) this.openRadial((['off', 'grid', 'points'] as const).map((s) => ({ label: SNAP_LABEL[s], checked: this.opts.snap === s, action: () => this.setSnap(s) })));
+        return true;
       case 'd': return void this.displayOptions(), true;
       case 'b': return this.setQuad(!this.quad), true;
       case 'delete': case 'backspace':
@@ -515,6 +753,8 @@ export class SceneView {
   }
 
   private onKeyUp(e: KeyboardEvent): void {
+    const k = e.key.toLowerCase();
+    if ((k === 'c' || k === 'x') && this.radial) this.radial.release(); // flick-and-release picks the highlighted item
     if (e.key !== ' ' || !this.spaceHeld) return;
     this.spaceHeld = false;
     if (!this.spaceUsed) this.frame();
@@ -530,6 +770,7 @@ export class SceneView {
     v.controls.mouseButtons.LEFT = nav ? THREE.MOUSE.ROTATE : null; // LMB selects unless navigating (Houdini: Alt/Space + LMB tumbles)
     if (e.button !== 0 || nav || (this.gizmo.object && this.gizmo.axis)) return;
     const b = v.el.getBoundingClientRect(), vr = this.vp.getBoundingClientRect();
+    if (this.tool === 'measure') return this.measureClick(v, e.clientX - b.left, e.clientY - b.top);
     if (viewportHooks.pointer.length) {
       const rc = new THREE.Raycaster();
       const rayAt = (m: PointerEvent) => (rc.setFromCamera(new THREE.Vector2(((m.clientX - b.left) / b.width) * 2 - 1, -((m.clientY - b.top) / b.height) * 2 + 1), v.camera), rc.ray.clone());
@@ -574,9 +815,64 @@ export class SceneView {
       { label: 'Frame Selected', key: 'F', action: () => this.frame(true) },
       { label: 'Home All', key: 'H', action: () => this.frame() },
       { label: 'Quad View', key: 'B', checked: this.quad, action: () => this.setQuad(!this.quad) },
+      { label: 'Visualizers…', action: () => void this.visualizers() },
       { label: 'Display Options…', key: 'D', action: () => void this.displayOptions() },
       { label: 'Flipbook…', action: () => void this.flipbookDialog() });
     showMenu(items, e.clientX, e.clientY);
+  }
+
+  // ------------------------------------------------------------------------------------ snapping and measuring
+
+  /** World position of the point of `src` nearest to view pixel (x, y) within maxPx (null when none). */
+  private nearestOf(v: View, src: SnapSource[], x: number, y: number, maxPx: number): THREE.Vector3 | null {
+    const cam = v.camera, w = v.el.clientWidth, hh = v.el.clientHeight;
+    let best: THREE.Vector3 | null = null;
+    for (const s of src) {
+      const i = nearestPoint(s.P, s.m, cam, w, hh, x, y, maxPx);
+      if (i < 0) continue;
+      best = new THREE.Vector3().fromArray(s.P, i * 3).applyMatrix4(s.m);
+      const q = best.clone().project(cam);
+      maxPx = Math.hypot(((q.x + 1) / 2) * w - x, ((1 - q.y) / 2) * hh - y);
+    }
+    return best;
+  }
+
+  /** Point snapping: puts the dragged handle on the nearest geometry point (as drawn when the drag started) within 12 px. */
+  private snapProxy(): void {
+    if (!this.snapPts || this.gizmo.mode !== 'translate') return;
+    const v = this.active, s = this.proxy.position.clone().project(v.camera);
+    const p = this.nearestOf(v, this.snapPts, ((s.x + 1) / 2) * v.el.clientWidth, ((1 - s.y) / 2) * v.el.clientHeight, 12);
+    if (p) this.proxy.position.copy(p);
+  }
+
+  /** Measure tool: two clicks give a distance; clicks snap to points, else hit surfaces, else the construction plane. */
+  private measureClick(v: View, x: number, y: number): void {
+    v.camera.updateMatrixWorld();
+    let p = this.nearestOf(v, this.drawn.map((d) => ({ P: d.pick.P, m: d.group.matrix })), x, y, 10);
+    if (!p) {
+      const rc = new THREE.Raycaster();
+      rc.setFromCamera(new THREE.Vector2((x / v.el.clientWidth) * 2 - 1, 1 - (y / v.el.clientHeight) * 2), v.camera);
+      const hit = rc.intersectObjects(this.drawn.flatMap((d) => [d.pick.mesh, ...d.pick.inst.map((i) => i.mesh)].filter((m): m is THREE.Mesh => !!m)), false)[0];
+      const n = { xz: [0, 1, 0], xy: [0, 0, 1], yz: [1, 0, 0] }[v.lookThrough ? 'xz' : PLANE[v.kind]];
+      p = hit ? hit.point.clone() : rc.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(n[0], n[1], n[2]), 0), new THREE.Vector3());
+    }
+    if (!p) return;
+    if (this.measurePts.length >= 2) this.measurePts = [];
+    this.measurePts.push(p);
+    this.updateMeasure();
+    if (this.measurePts.length === 2) this.app.status(`Distance ${+this.measurePts[0].distanceTo(p).toPrecision(6)}`);
+  }
+
+  private updateMeasure(): void {
+    disposeTree(this.measureGroup);
+    const p = this.measurePts;
+    if (p.length) {
+      const mat = { color: SEL_COLOR, depthTest: false, transparent: true };
+      this.measureGroup.add(new THREE.Points(new THREE.BufferGeometry().setFromPoints(p), new THREE.PointsMaterial({ ...mat, size: 8, sizeAttenuation: false })));
+      if (p.length === 2) this.measureGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(p), new THREE.LineBasicMaterial(mat)));
+      for (const o of this.measureGroup.children) o.renderOrder = 10;
+    }
+    this.requestRender();
   }
 
   // ------------------------------------------------------------------------------------ selection
@@ -609,7 +905,7 @@ export class SceneView {
     this.app.select(next);
   }
 
-  /** Objects under a click (mesh raycast, else nearest point / guide within a few pixels) or inside a box. */
+  /** Objects under a click (mesh or instance raycast, else nearest point / guide within a few pixels) or inside a box. */
   private pickObjects(cam: THREE.Camera, w: number, hh: number, reg: PickRegion): Node[] {
     const guides = this.guides.children.map((g) => ({ node: g.userData.node as Node, s: project(new Float32Array(3), g.matrix, cam, w, hh) }));
     if (!reg.click) {
@@ -623,9 +919,10 @@ export class SceneView {
     }
     const ray = new THREE.Raycaster();
     ray.setFromCamera(new THREE.Vector2((reg.x0 / w) * 2 - 1, 1 - (reg.y0 / hh) * 2), cam);
-    const meshes = this.drawn.flatMap((d) => (d.pick.mesh ? [d.pick.mesh] : []));
-    const hit = ray.intersectObjects(meshes, false)[0];
-    if (hit) return [this.drawn.find((d) => d.pick.mesh === hit.object)!.obj];
+    const owner = new Map<THREE.Object3D, Node>();
+    for (const d of this.drawn) for (const m of [d.pick.mesh, ...d.pick.inst.map((i) => i.mesh)]) if (m) owner.set(m, d.obj);
+    const hit = ray.intersectObjects([...owner.keys()], false)[0];
+    if (hit) return [owner.get(hit.object)!];
     let best: Node | null = null, bd = 10;
     const near = (s: Float32Array, node: Node) => {
       for (let i = 0; i < s.length; i += 2) {
@@ -725,12 +1022,16 @@ export class SceneView {
     }
     if (this.app.cwd.context !== 'obj') return;
     for (const x of this.drawn) {
-      if (!x.pick.wire || !this.app.selection.includes(x.obj)) continue;
-      const l = new THREE.LineSegments(x.pick.wire.geometry, new THREE.LineBasicMaterial({ color: SEL_COLOR, transparent: true, opacity: 0.75, depthFunc: THREE.LessEqualDepth }));
-      Object.assign(l, { matrixAutoUpdate: false, renderOrder: 5 });
-      l.userData.shared = true; // geometry belongs to the drawn object
-      l.matrix.copy(x.group.matrix);
-      this.hilite.add(l);
+      if (!this.app.selection.includes(x.obj)) continue;
+      for (const w of x.pick.wires) {
+        const mat = lineMaterial(SEL_COLOR, 0.75, (w.geometry as THREE.InstancedBufferGeometry).isInstancedBufferGeometry ? 1 : 0);
+        mat.depthFunc = THREE.LessEqualDepth;
+        const l = new THREE.LineSegments(w.geometry, mat);
+        Object.assign(l, { matrixAutoUpdate: false, renderOrder: 5 });
+        l.userData.shared = true; // geometry belongs to the drawn object
+        l.matrix.copy(x.group.matrix);
+        this.hilite.add(l);
+      }
     }
   }
 
@@ -760,7 +1061,7 @@ export class SceneView {
   }
 
   rebuild(): void {
-    const sc = this.app.scene, frame = sc.frame;
+    const sc = this.app.scene, frame = sc.frame, o = this.opts;
     disposeTree(this.content);
     this.sceneLights.clear();
     this.drawn = [];
@@ -772,14 +1073,16 @@ export class SceneView {
     let lopOwner: Node | null = this.app.cwd.owner;
     while (lopOwner && lopOwner.context !== 'lop') lopOwner = lopOwner.parent?.owner ?? null;
     const stage = this.app.cwd.context === 'lop' || !!lopOwner;
-    for (const hook of viewportHooks.world) for (const o of hook({ scene: sc, frame, cwd: this.app.cwd })) this.content.add(o);
+    const useLights = o.sceneLights || !!o.shadows, lightObjs: [Node, THREE.Matrix4][] = [];
+    const template: DisplayOpts = { ...o, shading: 'wire', points: false, normals: false, xray: false, shadows: false, colorVis: null, vecAttr: '' };
+    for (const hook of viewportHooks.world) for (const x of hook({ scene: sc, frame, cwd: this.app.cwd })) this.content.add(x);
     for (const obj of stage ? [] : sc.objects()) {
       const world = sc.worldTransform(obj, frame);
-      if (this.opts.sceneLights && obj.def.type === 'hlight') this.addSceneLight(obj, world);
+      if (useLights && obj.def.type === 'hlight') lightObjs.push([obj, world]);
       if (obj.net?.context !== 'sop') continue;
       const visible = obj.flags.display && (sc.parm(obj, 'tdisplay') ?? true);
       if (!visible && obj !== cur) continue;
-      const ghost = !!cur && obj !== cur && this.opts.ghost;
+      const ghost = !!cur && obj !== cur && o.ghost;
       const geo = sc.objectGeometry(obj, frame);
       if (!geo) continue;
       if (!ghost) (pts += geo.numPoints), (prims += geo.prims.length);
@@ -789,20 +1092,26 @@ export class SceneView {
       const ctx: DrawContext = { scene: sc, obj, frame, ghost };
       let mat: THREE.Material | null = null;
       for (const hook of viewportHooks.material) mat ??= hook(obj, geo, ctx);
-      const { objs, pick } = buildObjects(geo, this.opts, ghost, mat);
-      for (const o of objs) group.add(o);
-      for (const hook of viewportHooks.geometry) for (const o of hook(geo, ctx)) group.add(o);
+      const { objs, pick } = buildObjects(geo, o, ghost, mat, this.cache);
+      for (const x of objs) group.add(x);
+      for (const hook of viewportHooks.geometry) for (const x of hook(geo, ctx)) group.add(x);
       // templated SOPs inside the current object draw as wireframe
       if (obj === cur && obj.net)
         for (const n of obj.net.list())
-          if (n.flags.template && !n.flags.display) for (const o of buildObjects(sc.cook(n, frame), { ...this.opts, shading: 'wire', points: false, normals: false }, true, null).objs) group.add(o);
+          if (n.flags.template && !n.flags.display) for (const x of buildObjects(sc.cook(n, frame), template, true, null, this.cache).objs) group.add(x);
       this.content.add(group);
       this.drawn.push({ obj, geo, group, pick, ghost });
     }
+    this.cache.sweep();
+    const box = new THREE.Box3().setFromObject(this.content);
+    this.bounds = box.isEmpty() ? new THREE.Sphere(new THREE.Vector3(), 5) : box.getBoundingSphere(new THREE.Sphere());
+    for (const [obj, world] of lightObjs) this.addSceneLight(obj, world, !!o.shadows);
+    this.renderer.shadowMap.enabled = !!o.shadows;
     this.stats = { pts, prims, ms: performance.now() - t0 };
-    const lit = this.opts.sceneLights && this.sceneLights.children.length > 0;
+    const lit = useLights && this.sceneLights.children.length > 0;
     this.hemi.intensity = lit ? 0.25 : 1.2;
     this.head.intensity = lit ? 0 : 1.6;
+    this.updateLegend();
     // drop selected components that no longer exist
     const d = this.curDrawn();
     if (d && this.selMode !== 'objects') {
@@ -816,6 +1125,17 @@ export class SceneView {
     this.updateInfo();
     this.syncUI();
     this.requestRender();
+  }
+
+  /** Range of the colour visualizer on the first drawn geometry that has its attribute (for the legend). */
+  private updateLegend(): void {
+    const cv = this.opts.colorVis, d = cv ? this.drawn.find((x) => !x.ghost && findAttrib(x.geo, cv.attr)) : undefined;
+    if (!cv || !d) return void (this.legend = null);
+    const key = `${d.geo.uid}|${JSON.stringify(cv)}`;
+    if (this.legend?.key === key) return;
+    let [lo, hi] = cv.range ?? [Infinity, -Infinity];
+    if (!cv.range) for (const x of attribScalar(findAttrib(d.geo, cv.attr)!.a, cv.comp)) (lo = Math.min(lo, x)), (hi = Math.max(hi, x));
+    this.legend = { key, lo, hi };
   }
 
   private updateInfo(): void {
@@ -864,17 +1184,21 @@ export class SceneView {
     this.guides.add(g);
   }
 
-  private addSceneLight(obj: Node, world: THREE.Matrix4): void {
-    const sc = this.app.scene;
+  /** A three.js light for a light object; with shadows on, its shadow camera covers the drawn content. */
+  private addSceneLight(obj: Node, world: THREE.Matrix4, shadows: boolean): void {
+    const sc = this.app.scene, { center, radius } = this.bounds;
     const c = sc.parm(obj, 'light_color'), I = sc.parm(obj, 'light_intensity') * 2 ** sc.parm(obj, 'light_exposure');
     const color = new THREE.Color(c[0], c[1], c[2]);
     const type = sc.parm(obj, 'light_type');
     const pos = new THREE.Vector3().setFromMatrixPosition(world);
     const dir = new THREE.Vector3(0, 0, -1).transformDirection(world);
-    let l: THREE.Light;
+    let l: THREE.DirectionalLight | THREE.SpotLight | THREE.PointLight;
     if (type === 'distant' || type === 'sun') {
       const d = new THREE.DirectionalLight(color, I);
-      d.position.copy(dir.clone().multiplyScalar(-10));
+      d.position.copy(center).addScaledVector(dir, -radius * 2);
+      d.target.position.copy(center);
+      this.sceneLights.add(d.target);
+      Object.assign(d.shadow.camera, { left: -radius, right: radius, top: radius, bottom: -radius, near: radius * 0.01, far: radius * 4 });
       l = d;
     } else if (type === 'spot') {
       const s = new THREE.SpotLight(color, I * 10, 0, (sc.parm(obj, 'coneangle') * Math.PI) / 360, 0.3, 2);
@@ -887,29 +1211,47 @@ export class SceneView {
       p.position.copy(pos);
       l = p;
     }
+    if (shadows) {
+      l.castShadow = true;
+      l.shadow.mapSize.set(2048, 2048);
+      l.shadow.bias = -0.0005;
+      l.shadow.normalBias = radius * 0.002;
+      if (!(l instanceof THREE.DirectionalLight)) Object.assign(l.shadow.camera, { near: radius * 0.005, far: pos.distanceTo(center) + radius * 2 });
+      l.shadow.camera.updateProjectionMatrix();
+    }
     this.sceneLights.add(l);
   }
 
   // ------------------------------------------------------------------------------------ handles
 
-  /** Shows a transform handle for the current Transform SOP or object (Move/Rotate/Scale/Handle tools). */
+  /**
+   * Transform handle of the current node for the Move/Rotate/Scale/Handle tools: objects, Transform SOPs and any node
+   * with t/center/origin, r or size/rad/radius/scale parms (see handles.ts). The Handle tool picks move, else scale.
+   */
   private updateGizmo(): void {
-    const n = this.app.current, t = this.tool;
-    const ok = !!n && t !== 'select' && t !== 'view' && (n.type === 'sop/xform' || (n.context === 'obj' && !!n.parmDef('t') && !!n.parmDef('r')));
-    if (!ok || !n) {
+    const n = this.app.current, t = this.tool, grid = this.opts.snap === 'grid';
+    this.gizmo.translationSnap = grid ? this.opts.gridSpacing : null;
+    this.gizmo.rotationSnap = grid ? Math.PI / 12 : null;
+    this.gizmo.scaleSnap = grid ? 0.1 : null;
+    const spec = n && (n.context === 'sop' || n.context === 'obj') && t !== 'select' && t !== 'view' && t !== 'measure' ? handleSpec(n.allParms()) : null;
+    const mode = !spec ? null : t === 'move' ? 'translate' : t === 'rotate' ? 'rotate' : t === 'scale' ? 'scale' : spec.move ? 'translate' : spec.scale ? 'scale' : 'rotate';
+    const parm = mode === 'translate' ? spec?.move : mode === 'rotate' ? spec?.rotate : spec?.scale;
+    if (!n || !spec || !mode || !parm) {
       this.gizmo.detach();
       this.gizmoNode = null;
       return;
     }
     this.gizmoNode = n;
     if (this.gizmo.dragging) return;
-    const sc = this.app.scene, has = (p: string) => !!n.parmDef(p);
-    const tt: number[] = sc.parm(n, 't'), r: number[] = sc.parm(n, 'r'), s: number[] = has('s') ? sc.parm(n, 's') : [1, 1, 1];
-    const us: number = has('scale') ? sc.parm(n, 'scale') : 1, pv: number[] = has('p') ? sc.parm(n, 'p') : [0, 0, 0];
+    this.gizmo.setMode(mode);
+    const sc = this.app.scene, val = <T>(p: string | undefined, def: T): T => (p ? sc.parm(n, p) : def);
+    const tt = val(spec.move, [0, 0, 0]), r = val(spec.rotate, [0, 0, 0]), pv = val(spec.pivot, [0, 0, 0]), us = val(spec.us, 1);
+    const base = spec.scale ? sc.parm(n, spec.scale) : null;
+    const s: number[] = spec.scale && !spec.uniform ? base.map((v: number) => v * us || 1e-4) : [1, 1, 1];
     // the handle sits at the pivot, in the space of the node's parent
     const parent = n.context === 'obj' ? sc.worldTransform(n).multiply(sc.localTransform(n).invert()) : this.objectWorld(n);
-    parent.clone().multiply(composeSRT(tt.map((v, i) => v + pv[i]), r, s.map((v) => v * us))).decompose(this.proxy.position, this.proxy.quaternion, this.proxy.scale);
-    this.proxy.userData = { parent, pv, us };
+    parent.clone().multiply(composeSRT(tt.map((v, i) => v + pv[i]), r, s)).decompose(this.proxy.position, this.proxy.quaternion, this.proxy.scale);
+    this.proxy.userData = { parent, pv, us, spec, base };
     if (this.gizmo.object !== this.proxy) this.gizmo.attach(this.proxy);
   }
 
@@ -922,18 +1264,31 @@ export class SceneView {
   private applyGizmo(): void {
     const n = this.gizmoNode;
     if (!n) return;
-    const { parent, pv, us } = this.proxy.userData as { parent: THREE.Matrix4; pv: number[]; us: number };
+    const { parent, pv, us, spec, base } = this.proxy.userData as { parent: THREE.Matrix4; pv: number[]; us: number; spec: HandleSpec; base: number | number[] | null };
     this.proxy.updateMatrix();
     const p = new THREE.Vector3(), q = new THREE.Quaternion(), s = new THREE.Vector3();
     parent.clone().invert().multiply(this.proxy.matrix).decompose(p, q, s);
     const r3 = (v: number) => Math.round(v * 1000) / 1000, sc = this.app.scene, mode = this.gizmo.mode;
+    // a locked parm just doesn't move (one warning per drag instead of an error on every pointer move)
+    const set = (name: string, v: ParmValue) => {
+      try {
+        sc.setParm(n, name, v);
+      } catch (err) {
+        if (!this.lockWarned) this.app.status((err as Error).message, 'warn');
+        this.lockWarned = true;
+      }
+    };
     // only write the channel being dragged so the others don't drift through rounding
-    if (mode === 'translate') sc.setParm(n, 't', p.toArray().map((v, i) => r3(v - pv[i])));
-    if (mode === 'rotate') {
+    if (mode === 'translate' && spec.move) set(spec.move, p.toArray().map((v, i) => r3(v - pv[i])));
+    if (mode === 'rotate' && spec.rotate) {
       const e = new THREE.Euler().setFromQuaternion(q, 'ZYX');
-      sc.setParm(n, 'r', [e.x, e.y, e.z].map((v) => r3((v * 180) / Math.PI)));
+      set(spec.rotate, [e.x, e.y, e.z].map((v) => r3((v * 180) / Math.PI)));
     }
-    if (mode === 'scale' && n.parmDef('s')) sc.setParm(n, 's', s.toArray().map((v) => r3(v / (us || 1))));
+    if (mode === 'scale' && spec.scale && base !== null) {
+      const f = uniformFactor(s.toArray());
+      if (!spec.uniform) set(spec.scale, s.toArray().map((v) => r3(v / (us || 1))));
+      else set(spec.scale, Array.isArray(base) ? base.map((v) => r3(v * f)) : r3(base * f));
+    }
     this.app.changed(false);
   }
 
@@ -942,10 +1297,11 @@ export class SceneView {
   private async displayOptions(): Promise<void> {
     const o = this.opts, onOff = (b: boolean) => (b ? 'On' : 'Off'), sel = ['On', 'Off'];
     const r = await formDialog('Display Options', [
+      { name: 'shading', label: 'Shading', type: 'select', options: SHADINGS.map((s) => SHADING_LABEL[s]), value: SHADING_LABEL[o.shading] },
       { name: 'bg', label: 'Background', type: 'select', options: Object.keys(BACKGROUNDS), value: o.bg },
       { name: 'grid', label: 'Grid', type: 'select', options: sel, value: onOff(o.grid) },
       { name: 'gridSize', label: 'Grid Size', type: 'number', value: String(o.gridSize) },
-      { name: 'gridSpacing', label: 'Grid Spacing', type: 'number', value: String(o.gridSpacing) },
+      { name: 'gridSpacing', label: 'Grid Spacing (and grid snap)', type: 'number', value: String(o.gridSpacing) },
       { name: 'pointSize', label: 'Point Size (px)', type: 'number', value: String(o.pointSize) },
       { name: 'wireOpacity', label: 'Wire Opacity', type: 'number', value: String(o.wireOpacity) },
       { name: 'ghostOpacity', label: 'Ghost Opacity', type: 'number', value: String(o.ghostOpacity) },
@@ -958,10 +1314,32 @@ export class SceneView {
       return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def;
     };
     Object.assign(o, {
+      shading: SHADINGS.find((s) => SHADING_LABEL[s] === r.shading) ?? o.shading,
       bg: r.bg in BACKGROUNDS ? r.bg : o.bg, grid: r.grid === 'On', showGuides: r.showGuides === 'On', backface: r.backface === 'On',
       gridSize: num(r.gridSize, 1, 10000, o.gridSize), gridSpacing: num(r.gridSpacing, 0.01, 1000, o.gridSpacing), pointSize: num(r.pointSize, 1, 30, o.pointSize),
       wireOpacity: num(r.wireOpacity, 0, 1, o.wireOpacity), ghostOpacity: num(r.ghostOpacity, 0, 1, o.ghostOpacity),
     });
+    this.rebuild();
+  }
+
+  /** Visualizers: colour by an attribute through a ramp, vector lines, and value text markers. */
+  private async visualizers(): Promise<void> {
+    const o = this.opts, cv = o.colorVis, geos = this.drawn.filter((d) => !d.ghost).map((d) => d.geo);
+    const r = await formDialog('Visualizers', [
+      { name: 'color', label: 'Color by Attribute', type: 'select', options: ['Off', ...attribNames(geos, (a) => a.type !== 'string')], value: cv?.attr ?? 'Off' },
+      { name: 'comp', label: 'Component', type: 'select', options: COMPS, value: COMPS[(cv?.comp ?? -1) + 1] },
+      { name: 'ramp', label: 'Ramp', type: 'select', options: Object.keys(RAMPS), value: cv?.ramp ?? 'Infra-red' },
+      { name: 'range', label: 'Range (min max; empty = auto)', value: cv?.range?.join(' ') ?? '' },
+      { name: 'vec', label: 'Vector Lines', type: 'select', options: ['Off', ...attribNames(geos, (a) => a.size === 3 && a.type !== 'string')], value: o.vecAttr || 'Off' },
+      { name: 'vecScale', label: 'Vector Scale', type: 'number', value: String(o.vecScale ?? 1) },
+      { name: 'marker', label: 'Text Markers', type: 'select', options: ['Off', ...attribNames(geos)], value: o.marker || 'Off' },
+    ], 'Apply', 'Attributes of the displayed geometry (point, primitive or vertex).');
+    if (!r) return;
+    const range = r.range.trim().split(/[\s,]+/).map(Number);
+    o.colorVis = r.color === 'Off' ? null : { attr: r.color, comp: Math.max(0, COMPS.indexOf(r.comp)) - 1, ramp: r.ramp, range: range.length === 2 && range.every(Number.isFinite) ? [range[0], range[1]] : null };
+    o.vecAttr = r.vec === 'Off' ? '' : r.vec;
+    o.vecScale = Number.isFinite(parseFloat(r.vecScale)) ? parseFloat(r.vecScale) : 1;
+    o.marker = r.marker === 'Off' ? '' : r.marker;
     this.rebuild();
   }
 

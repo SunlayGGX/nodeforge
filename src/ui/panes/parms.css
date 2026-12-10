@@ -20,10 +20,12 @@
 .parms .pf.nums input[type='text'] { flex: 0 1 calc((100% - 4px) / 3); min-width: 30px; }
 .parms .pf.n4 input[type='text'] { flex: 1 1 0; }
 .parms .pf input[type='range'] { flex: 1 1 0; min-width: 40px; height: 14px; margin: 0 2px 0 6px; accent-color: #a0aab4; }
-.parms .pf input.expr { background: #2b4b70; border-color: #1c3350; color: #eef5ff; }
+/* animated values: keyframed green (bright on a key), expressions purple, ch() references teal, like Houdini */
+.parms { --expr: #4d3f72; }
+.parms .pf input.expr { background: var(--expr); border-color: #2c2346; color: #f3efff; }
 .parms .pf input.expr.chref { background: #24585c; border-color: #173a3d; }
 .parms .pf input.expr.err { background: #6b2626; border-color: #401515; }
-.parms .pf input.keyed { background: #3a6633; border-color: #22401e; color: #f0fff0; }
+.parms .pf input.keyed { background: var(--keyed); border-color: #22401e; color: #f0fff0; }
 .parms .pf input.keyed.onkey { background: #5ea64f; border-color: #2f5a27; color: #fff; }
 .parms .pf select { appearance: none; padding-right: 20px; cursor: pointer;
   background: #3b3b3b url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='5'%3E%3Cpath d='M0 0h8L4 5z' fill='%23bbb'/%3E%3C/svg%3E") no-repeat right 7px center; border-color: #1a1a1a; }
@@ -31,7 +33,7 @@
 .parms .swatch { width: 24px; height: 21px; flex: none; margin-right: 2px; }
 .parms .ptoggle { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; color: #c8c8c8; font-size: 11.5px; padding: 1px 4px 1px 0; border-radius: 2px; }
 .parms .ptoggle input { margin: 0; width: 14px; height: 14px; accent-color: #8fa6bd; }
-.parms .ptoggle.keyed { background: #3a6633; padding-left: 3px; }
+.parms .ptoggle.keyed { background: var(--keyed); padding-left: 3px; }
 .parms .folder-tabs { margin-top: 6px; gap: 2px; padding-left: 2px; border-bottom: 1px solid #5c5c5c; }
 .parms .folder-tab { padding: 2px 12px; background: #2a2a2a; border: 1px solid #1d1d1d; border-bottom: none; border-radius: 4px 4px 0 0; color: #a8a8a8; font-size: 11.5px; }
 .parms .folder-tab:hover { background: #343434; color: #ddd; }
@@ -41,6 +43,26 @@
 .parms .folder-body .folder-body { margin: 0 4px 4px; background: #3a3a3a; }
 .parms .psep { margin: 5px 0; }
 .parms .pbutton { height: 22px; }
+/* expression language badge in the header (Python) */
+.parms .langbadge { flex: none; padding: 0 5px; border-radius: 8px; background: #2f5d8a; color: #ffe27a; font: 600 10px/16px system-ui, sans-serif; }
+/* locked parms: dimmed, not editable */
+.parms .prow.locked .pl { color: #8a8a8a; font-style: italic; }
+.parms .prow.locked .pf { opacity: .55; }
+/* collapsible folders */
+.parms .fold-sec { margin: 4px 0; }
+.parms .fold-head { display: flex; align-items: center; gap: 4px; width: 100%; height: 20px; padding: 0 4px; background: #3a3a3a; border: 1px solid #2a2a2a; border-radius: 2px; color: #ddd; font-size: 11.5px; text-align: left; }
+.parms .fold-head:hover { background: #444; }
+.parms .fold-arrow { width: 10px; color: #aaa; }
+.parms .fold-sec > .prows { padding: 2px 0 2px 6px; border-left: 1px solid #4a4a4a; margin-left: 5px; }
+/* multiparm blocks: count row, then numbered instances */
+.parms .pf input.mcount { flex: 0 0 48px; }
+.parms .pinst { margin: 2px 0 3px 8px; border: 1px solid #2a2a2a; border-left: 3px solid #556070; background: #333; }
+.parms .pinst-head { display: flex; align-items: center; gap: 4px; height: 20px; padding: 0 2px; background: #3a3d42; }
+.parms .pinst-tog { width: 18px; height: 18px; padding: 0; background: none; border: none; color: #bbb; }
+.parms .pinst-num { min-width: 16px; font-weight: 600; color: #d6dde6; }
+.parms .pinst-sum { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11px; }
+.parms .pinst-head .icon-btn { height: 17px; min-width: 20px; padding: 0 4px; font-size: 11px; }
+.parms .pinst .prow { grid-template-columns: 125px minmax(0, 1fr); padding-right: 2px; }
 
 /* value ladder (middle-drag on a number field) */
 .ladder { position: fixed; z-index: 3000; width: 72px; background: rgba(36,36,36,.94); border: 1px solid #0d0d0d; box-shadow: 0 6px 18px rgba(0,0,0,.6); pointer-events: none; font: 11px Consolas, ui-monospace, monospace; }
@@ -60,6 +82,7 @@
 .pi-item { padding: 2px 6px; cursor: default; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pi-item:hover { background: #333; }
 .pi-item.on { background: #4a5a6b; }
+.pi-item.sub { padding-left: 20px; }
 .pi-tools { display: flex; gap: 3px; }
 .pi-form { flex: 1; display: flex; flex-direction: column; gap: 5px; overflow: auto; }
 .pi-form .dlg-row { grid-template-columns: 90px 1fr; }

@@ -2,7 +2,7 @@
 
 Nodeforge is a procedural, node-based 3D application modelled on Houdini's workflow and layout. It is written in TypeScript with three.js and runs as a Windows desktop app or in the browser.
 
-It has a hierarchy of node networks: objects, geometry (SOPs), dynamics (DOPs), a USD-style stage (LOPs), VOPs, materials, compositing, channels, tasks and outputs, 314 node types in all. Parameters take expressions and keyframes. Wrangles run real VEX. It includes digital assets, packed primitives and vertex attributes, NURBS, UV unwrapping, heightfield terrain, KineFX-style rigging and crowds, simulation solvers (POP, Vellum, RBD, FLIP with whitewater, Pyro, MPM, Ocean), a GPU and CPU path tracer, and a Houdini-like interface with shelves, desktops, tabbed panes and a playbar.
+It has a hierarchy of node networks: objects, geometry (SOPs), dynamics (DOPs), a USD-style stage (LOPs), VOPs, materials, compositing (COPs), channels (CHOPs), tasks (TOPs) and outputs, 437 node types in all. Parameters take expressions (HScript-style or Python), keyframes and multiparm blocks. Wrangles run real VEX, and real Python 3 (in WebAssembly) drives a `hou` module, the Python SOP and the Python Shell. It includes digital assets, packed primitives with GPU instancing, vertex attributes, NURBS, UV unwrapping, sparse VDBs, heightfield terrain, KineFX-style rigging, APEX-style rig graphs with an animate state, crowds, simulation solvers (POP, Vellum, RBD, FLIP with whitewater, Pyro, MPM, FEM solids and muscles, wires, Ocean), file formats (OBJ, PLY, STL, glTF, FBX, Alembic, Houdini `.geo`), a GPU and CPU path tracer, game-art tools, and a Houdini-like interface with shelves, desktops, radial menus, tabbed and floating panes, preferences, color schemes and a hotkey editor.
 
 It is not affiliated with SideFX and does not use Houdini's name, logo or icons. See [FEATURES.md](FEATURES.md) for what exists and what doesn't, and [ARCHITECTURE.md](ARCHITECTURE.md) for the code layout and how to add nodes.
 
@@ -34,8 +34,10 @@ The installer uses WiX Toolset v5 (MS-RL). WiX v6 and later need the Open Source
 
 ## Quick tour
 
-- **File › Examples** has scenes to start from: terrain, particle fountain, extrude + subdivide, Vellum cloth, RBD destruction, FLIP tank, FLIP whitewater, ocean, wrangle ripple, DOP particles, MPM snow, grain pile, NURBS surfaces, remesh and bridge, eroded terrain, character walk, crowd, UV unwrap and a Solaris stage. You can also load one at startup with `?example=<name>`.
-- **Desktops** (top right): Build, Animate, Technical Director, Composite, Lookdev and Solaris.
+- **File › Examples** has 33 scenes to start from: terrain, particle fountain, extrude + subdivide, Vellum cloth, RBD destruction, FLIP tank, FLIP whitewater, ocean, wrangle ripple, DOP particles, MPM snow, grain pile, NURBS surfaces, remesh and bridge, eroded terrain, character walk, crowd, UV unwrap, Solaris stage, autorig and animate, motion mixer, FEM jelly, muscle flex, wires in wind, point deform and lattice, sparse VDB, VDB from particles, procedural texture (COP), audio driven (CHOP), TOP wedge, procedural tree, building generator and game asset tools. You can also load one at startup with `?example=<name>`.
+- **Desktops** (top right): Build, Animate, Technical Director, Composite, Lookdev and Solaris, plus your own (Windows › Save Desktop). Edit › Preferences has color schemes (Dark, Light, Pro) and Edit › Hotkeys rebinds commands.
+- **Python:** the Python Shell pane runs Python 3 with `hou` (`hou.node('/obj').createNode('geo')`); the `python` SOP edits geometry with `hou.pwd().geometry()`; Edit › Expression Language switches selected nodes to Python expressions. Python loads on first use (about 12 MB).
+- **Rigging:** in the "Autorig and animate" example, turn on Edit › Rig Animate State, then click and drag the rig controls in the viewport (keys are set as you drag; K sets keys).
 - **Shelves** (top) create objects with a SOP inside, like Houdini's shelf tools. FX shelves add solvers to the selected object.
 - **Network view:**
   - Creating and wiring: **Tab** adds a node. Drag between ports to wire; drop a node onto a wire to insert it.
@@ -53,7 +55,7 @@ The installer uses WiX Toolset v5 (MS-RL). WiX v6 and later need the Open Source
 - **Solaris:** dive into `/stage` to see the USD-style stage; the Scene Graph Tree lists its prims. File › Export Stage writes `.usda`.
 - **Assets** menu: turn a subnet into a digital asset, save its definition, export or install libraries.
 - **Render** menu: the Render View path traces the scene on the GPU (XPU) or CPU, with AOVs, denoising, depth of field and IPR. Karma ROPs in `/out` render sequences to PNG.
-- **Python Shell** pane: a JavaScript console with a `hou`-like API, for example `hou.node('/obj').createNode('geo')`.
+- **Python Shell** pane: Python 3 with `hou` (Tab completion, history, multi-line input), plus a JavaScript tab with the same API.
 
 ## Wrangle example (VEX)
 
@@ -69,7 +71,7 @@ foreach (int pt; nb) v@N += point(1, "P", pt) - @P;
 
 Help › VEX Functions lists the 235 built-ins with their signatures.
 
-**Security:** expressions, the shell and old JavaScript-style wrangles run real JavaScript with the app's privileges, the same way Python inside a `.hip` file does. Only open scene files you trust.
+**Security:** expressions, Python code (Python SOP, Python expressions, scripts), the shell and old JavaScript-style wrangles run with the app's privileges, the same way Python inside a `.hip` file does. Only open scene files you trust.
 
 ## License
 

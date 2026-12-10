@@ -1,7 +1,9 @@
-// Volume SOPs (VDB-style tools on dense grids) and the Pyro Solver.
+// Volume SOPs (VDB-style tools) and the Pyro Solver.
 // Conventions (see src/vol/grid.ts): fog volumes such as 'density', 'temperature', 'flame' are >= 0; SDF volumes
 // are named 'surface' (negative inside); vector fields are three scalar volumes '<name>.x', '<name>.y', '<name>.z'
 // (the pyro solver writes 'vel.x/.y/.z'). Display settings live in detail attributes 'vis_*' (Volume Visualization).
+// VDB from Polygons builds sparse grids (src/vol/sparse.ts); Convert VDB and VDB Smooth keep sparse grids sparse;
+// the other tools work on dense grids, reading sparse ones through their dense view.
 import { Geometry, Volume } from '../core/geometry.ts';
 import { defineSop, P, type CookContext } from '../core/scene.ts';
 import { rng, runSnippet } from '../core/expr.ts';
@@ -9,6 +11,9 @@ import {
   bounds, convolve, gridVolume, isSdf, likeVolume, meshToSdf, metaballField, nameMatch, resampleTo, sameGrid, sdfToFog, splatSpheres, volumeToMesh, type V3,
 } from '../vol/grid.ts';
 import { PyroGrid } from '../vol/pyro.ts';
+import { asDense, SparseVolume } from '../vol/sparse.ts';
+import { filterSparse, fogToSdfSparse, meshToSparse, sdfToFogSparse, sparseToMesh } from '../vol/levelset.ts';
+import { capVoxelSize, sdfOutputs } from './sparsevdb.ts';
 
 const MAX_VOXELS = 4e6;
 const usesTime = (code: string) => /@(Frame|Time)\b|\$F\b|\$T\b/.test(code);
@@ -39,6 +44,16 @@ function polygonsToVolumes(src: Geometry, p: Record<string, any>, ctx: CookConte
   return out;
 }
 
+/** Sparse narrow-band SDF (and/or fog) of the closed polygons, on a lattice anchored at the world origin. */
+function polygonsToSparse(src: Geometry, p: Record<string, any>, ctx: CookContext): Volume[] {
+  if (!src.prims.some((pr) => pr.closed && pr.pts.length >= 3)) throw new Error('Input has no closed polygons');
+  const band = Math.max(1, Math.round(p.exband));
+  let area = 0;
+  src.prims.forEach((pr, i) => pr.closed && pr.pts.length >= 3 && (area += src.primNormal(i).length() / 2));
+  const vs = capVoxelSize(p.voxelsize, (s) => (area / (64 * s * s)) * (1 + band / 4) + 1, ctx);
+  return sdfOutputs(meshToSparse(src, p.sdfname || 'surface', vs, band), p);
+}
+
 const fromPolygonParms = () => [
   VS(), P.int('exband', 'Exterior Band Voxels', 3, { min: 1 }),
   P.menu('output', 'Output', ['sdf', 'fog', 'both'], { menuLabels: ['Distance VDB', 'Fog VDB', 'Distance and Fog'] }),
@@ -49,10 +64,10 @@ defineSop({
   type: 'vdbfrompolygons', label: 'VDB from Polygons', category: 'Volume', icon: 'vdbfrompolygons',
   inputs: 1, minInputs: 1, inputLabels: ['Polygons'],
   parms: fromPolygonParms(),
-  help: 'Converts a closed polygon mesh into volumes: a signed distance field named "surface" (negative inside, exact within the exterior band and clamped beyond it) and/or a fog volume named "density" (1 inside, 0 outside, 0.5 at the surface). Distances come from the closest triangle; inside/outside from ray parity, so the mesh must be closed. Output contains only the volumes.',
+  help: 'Converts a closed polygon mesh into sparse VDB volumes: a narrow-band signed distance field named "surface" (negative inside, exact within the band and clamped beyond it, interior stored as constant tiles) and/or a fog volume named "density" (1 inside, 0 outside, 0.5 at the surface). Distances come from the closest triangle; inside/outside from ray parity, so the mesh must be closed. Memory follows the surface area, not the bounding box. Output contains only the volumes.',
   cook([src], p, ctx) {
     const g = new Geometry();
-    g.volumes = polygonsToVolumes(src, p, ctx);
+    g.volumes = polygonsToSparse(src, p, ctx);
     return g;
   },
 });
@@ -149,17 +164,18 @@ defineSop({
       const conv = g.volumes.filter(sel);
       if (!conv.length) ctx.warn('No volumes to convert');
       g.volumes = g.volumes.filter((v) => !sel(v));
-      for (const v of conv) g.append(volumeToMesh(v, p.isovalue));
+      for (const v of conv) g.append(v instanceof SparseVolume ? sparseToMesh(v, p.isovalue) : volumeToMesh(v, p.isovalue));
       return g;
     }
     const toSdf = p.conversion === 'sdf';
     if (src.prims.some((pr) => pr.closed && pr.pts.length >= 3)) {
       const out = new Geometry();
-      out.volumes = [...polygonsToVolumes(src, { ...p, output: p.conversion }, ctx), ...g.volumes];
+      out.volumes = [...polygonsToSparse(src, { ...p, output: p.conversion }, ctx), ...g.volumes];
       return out;
     }
     g.volumes = g.volumes.map((v) => {
       if (!sel(v) || isSdf(v) === toSdf) return v;
+      if (v instanceof SparseVolume) return toSdf ? fogToSdfSparse(v, p.isovalue, Math.max(1, p.exband)) : sdfToFogSparse(v, 'density', p.isovalue);
       const h = v.voxelSize[0];
       if (!toSdf) {
         const fog = likeVolume(v, 'density');
@@ -183,12 +199,13 @@ const blurDef = (type: string, label: string, modes: string[], modeLabels: strin
       const r = Math.max(1, Math.round(p.radius));
       // gaussian: r passes of the binomial [1 2 1] kernel (variance r/2 per axis); box/mean: one box of radius r
       const [kernel, times] = p.mode === 'gaussian' ? [[1, 2, 1], r] : [new Array(2 * r + 1).fill(1), 1];
-      for (const v of g.volumes) if (nameMatch(v.name, p.group)) convolve(v, kernel, times * Math.max(1, p.iterations));
+      const n = times * Math.max(1, p.iterations);
+      g.volumes = g.volumes.map((v) => (!nameMatch(v.name, p.group) ? v : v instanceof SparseVolume ? filterSparse(v, kernel, n) : (convolve(v, kernel, n), v)));
       return g;
     },
   });
-blurDef('volumeblur', 'Volume Blur', ['gaussian', 'box'], ['Gaussian', 'Box'], 'Blurs volumes with a separable gaussian or box filter, repeated for the given iterations. The filter radius is in voxels. Values near the grid edge are averaged over the voxels that exist, so totals are kept except where content touches the boundary.');
-blurDef('vdbsmooth', 'VDB Smooth', ['gaussian', 'mean'], ['Gaussian', 'Mean Value'], 'Smooths volumes (distance or fog) with a gaussian or mean-value filter of the given width in voxels, repeated for the given iterations. Smoothing a distance volume before Convert VDB rounds off sharp edges and noise.');
+blurDef('volumeblur', 'Volume Blur', ['gaussian', 'box'], ['Gaussian', 'Box'], 'Blurs volumes with a separable gaussian or box filter, repeated for the given iterations. The filter radius is in voxels. Values near the grid edge are averaged over the voxels that exist, so totals are kept except where content touches the boundary. Sparse VDBs are filtered over their active voxels and stay sparse.');
+blurDef('vdbsmooth', 'VDB Smooth', ['gaussian', 'mean'], ['Gaussian', 'Mean Value'], 'Smooths volumes (distance or fog) with a gaussian or mean-value filter of the given width in voxels, repeated for the given iterations. Smoothing a distance volume before Convert VDB rounds off sharp edges and noise. Sparse VDBs are filtered over their active voxels and stay sparse (VDB Smooth SDF also rebuilds the distances).');
 
 defineSop({
   type: 'volumewrangle', label: 'Volume Wrangle', category: 'Volume', icon: 'volumewrangle',
@@ -198,6 +215,7 @@ defineSop({
   help: 'Runs a VEX snippet once per voxel of the first selected volume. Volumes are bound by name (@density, @temperature); vector volumes name.x/.y/.z appear as one vector (@vel). @P is the voxel center and @ix/@iy/@iz its index. Writing a new attribute (f@mask = ...) creates a volume on the same grid. Volumes on other grids are readable (resampled) but not written.',
   cook(inputs, p, ctx) {
     const g = inputs[0].clone();
+    g.volumes = g.volumes.map((v) => (nameMatch(v.name, p.group) ? asDense(v) : v)); // shortcut: sparse grids are written densely
     const bound = g.volumes.filter((v) => nameMatch(v.name, p.group));
     if (!bound.length) { ctx.warn('No volumes to process'); return g; }
     const ref = bound[0], [nx, ny, nz] = ref.res, n = ref.data.length;
@@ -252,6 +270,7 @@ defineSop({
   cook([a, b], p, ctx) {
     const g = a.clone();
     if (!b.volumes.length) { ctx.warn('Second input has no volumes'); return g; }
+    g.volumes = g.volumes.map((v) => (nameMatch(v.name, p.group) ? asDense(v) : v)); // shortcut: sparse grids are mixed densely
     for (const v of g.volumes) {
       if (!nameMatch(v.name, p.group)) continue;
       const bd = resampleTo(b.volumes.find((x) => x.name === v.name) ?? b.volumes[0], v), d = v.data, s = p.scale, t = p.blend, m = p.method;

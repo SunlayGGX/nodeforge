@@ -83,12 +83,12 @@ defineNode({
 defineNode({
   context: 'lop', type: 'sublayer', label: 'Sublayer', category: 'Import', icon: 'file', inputs: 1, inputLabels: ['Stage'],
   parms: [
-    P.file('filepath1', 'File 1', '', { help: '.usda text, loaded with the Load button. File 1 is stronger than File 2.' }), P.file('filepath2', 'File 2', ''),
+    P.multi('num_files', 'Number of Files', [P.file('filepath#', 'File #', '', { help: '.usda text, loaded with the Load button. File 1 is stronger than File 2.' })], { default: 1 }),
     P.menu('position', 'Sublayer Position', ['strongest', 'weakest'], { menuLabels: ['Strongest (over the input)', 'Weakest (under the input)'] }),
   ],
   help: 'Composes .usda files with the input stage as layers. Stronger layers win per attribute, relationship and metadata; prims from every layer are kept.',
   cook([inp], p) {
-    const files = [p.filepath1, p.filepath2].filter(Boolean).map((t: string) => parseUSDA(t));
+    const files = p.num_files.map((f: { filepath: string }) => f.filepath).filter(Boolean).map((t: string) => parseUSDA(t));
     if (!inp) return compose(files);
     return compose(p.position === 'strongest' ? [...files, inp] : [inp, ...files]);
   },
@@ -210,12 +210,13 @@ defineNode({
 
 defineNode({
   context: 'lop', type: 'assignmaterial', label: 'Assign Material', category: 'Shading', icon: 'matsop', inputs: 1, minInputs: 1, inputLabels: ['Stage'],
-  parms: [1, 2, 3].flatMap((i) => [pattern(i === 1 ? '/*' : '', 'primpattern' + i, `Primitives ${i}`), P.string('matspecpath' + i, `Material Path ${i}`, i === 1 ? '/materials/principledshader1' : '')]),
+  parms: [P.multi('nummaterials', 'Number of Materials', [pattern('', 'primpattern#', 'Primitives #'), P.string('matspecpath#', 'Material Path #', '')], {
+    default: 1, instanceDefaults: [{ primpattern: '/*', matspecpath: '/materials/principledshader1' }],
+  })],
   help: 'Binds materials to prims (material:binding). Bindings are inherited by children; the nearest binding wins. Later rows win over earlier ones.',
   cook([inp]: Stage[], p, ctx) {
     const s = inp.clone();
-    for (const i of [1, 2, 3]) {
-      const pat: string = p['primpattern' + i], mat: string = p['matspecpath' + i];
+    for (const { primpattern: pat, matspecpath: mat } of p.nummaterials as { primpattern: string; matspecpath: string }[]) {
       if (!pat.trim() || !mat.trim()) continue;
       const mp = cleanPath(mat);
       if (s.flat().get(mp)?.type !== 'Material') ctx.warn(`No Material prim at ${mp}`);

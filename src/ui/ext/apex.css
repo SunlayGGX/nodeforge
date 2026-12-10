@@ -1,0 +1,21 @@
+/* Motion Mixer pane (apex pack). */
+.mm-bar { display: flex; align-items: center; gap: 8px; padding: 4px 8px; background: var(--bg2); border-bottom: 1px solid var(--line); font-size: 11.5px; }
+.mm-bar .muted { color: var(--muted); }
+.mm-title { font-weight: 600; }
+.mm-body { position: relative; flex: 1; overflow: hidden auto; background: var(--bg); user-select: none; }
+.mm-ruler { position: relative; height: 22px; background: var(--bg3); border-bottom: 1px solid var(--line); cursor: ew-resize; overflow: hidden; }
+.mm-tick { position: absolute; top: 0; height: 100%; border-left: 1px solid #5a5a5a; padding-left: 3px; font-size: 10px; line-height: 22px; color: var(--muted); }
+.mm-lane { position: relative; height: 34px; border-bottom: 1px solid var(--line); overflow: hidden; }
+.mm-label { position: absolute; left: 0; top: 0; z-index: 2; width: 160px; height: 100%; box-sizing: border-box; display: flex; align-items: center; gap: 6px; padding: 0 6px; background: var(--bg2); border-right: 1px solid var(--line); font-size: 11.5px; }
+.mm-label b { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.mm-w { color: var(--muted); font-variant-numeric: tabular-nums; }
+.mm-lane.live .mm-w { color: var(--accent); }
+.mm-del { padding: 0 5px; line-height: 16px; }
+.mm-block { position: absolute; top: 5px; height: 24px; box-sizing: border-box; border: 1px solid #0008; border-radius: 3px; cursor: grab; overflow: hidden; }
+.mm-name { position: relative; padding: 0 9px; font-size: 11px; line-height: 22px; color: #111; white-space: nowrap; pointer-events: none; }
+.mm-fade { position: absolute; top: 0; height: 100%; pointer-events: none; }
+.mm-edge { position: absolute; top: 0; z-index: 1; width: 6px; height: 100%; cursor: ew-resize; }
+.mm-edge.l { left: 0; }
+.mm-edge.r { right: 0; }
+.mm-bh { position: absolute; top: 0; z-index: 1; width: 8px; height: 8px; background: #fffc; clip-path: polygon(0 0, 100% 0, 50% 100%); cursor: col-resize; }
+.mm-head { position: absolute; top: 0; bottom: 0; z-index: 3; width: 0; border-left: 2px solid var(--accent); pointer-events: none; }

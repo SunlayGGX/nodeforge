@@ -1,8 +1,12 @@
 import './parms.css';
 import { attachVexHighlight } from '../../vex/highlight.ts';
 import type { App } from '../../app.ts';
-import { channelNames, defaultRamp, isRamp, parmSize, type Node, type ParmDef, type ParmType, type ParmValue, type Ramp } from '../../core/scene.ts';
-import { drag, h, pickFile } from '../dom.ts';
+import {
+  applyPreset, channelNames, clampParm, defaultRamp, expandParms, exprLanguages, foldSpare, insertInstance, isPreset, isRamp, makePreset, multiCount,
+  parmSize, readPresets, removeInstance, revertParm, unfoldSpare, writePresets, type Node, type ParmDef, type ParmPreset, type ParmType, type ParmValue,
+  type Ramp,
+} from '../../core/scene.ts';
+import { download, drag, h, pickFile } from '../dom.ts';
 import { iconSvg } from '../icons.ts';
 import { showMenu, type MenuItem } from '../menu.ts';
 import { registerPane } from '../panes.ts';
@@ -17,18 +21,27 @@ const fmt = (v: unknown) => (typeof v === 'number' ? String(Math.round(v * 1e6) 
 const isExpr = (v: unknown) => typeof v === 'string' && v.trim() !== '' && !Number.isFinite(Number(v));
 const CHREF = /\bch\w*\s*\(/;
 const NUMERIC: ParmType[] = ['float', 'int', 'vec2', 'vec3', 'vec4', 'color'];
-const TYPES: ParmType[] = [...NUMERIC, 'toggle', 'string', 'menu', 'path', 'file', 'code', 'ramp', 'button', 'separator', 'label'];
+const TYPES: ParmType[] = [...NUMERIC, 'toggle', 'string', 'menu', 'path', 'file', 'code', 'ramp', 'button', 'separator', 'label', 'multi'];
 const fmtDefault = (v: ParmValue) => (isRamp(v) ? '' : Array.isArray(v) ? v.join(' ') : typeof v === 'boolean' ? (v ? '1' : '0') : String(v));
 const parseDefault = (type: ParmType, s: string, menu?: string[]): ParmValue => {
   const size = parmSize(type);
   if (type === 'ramp') return defaultRamp(false);
+  if (type === 'multi') return Math.max(0, Math.round(Number(s)) || 0);
   if (type === 'toggle') return s.trim() === '1' || s.trim() === 'true';
   if (type === 'string' || type === 'path' || type === 'code' || type === 'file') return s;
   if (type === 'menu') return menu?.includes(s.trim()) ? s.trim() : menu?.[0] ?? '';
   if (size > 1) return s.split(/[ ,]+/).filter(Boolean).map((x) => Number(x) || 0).concat([0, 0, 0, 0]).slice(0, size);
   return Number(s) || 0;
 };
-let parmClipboard: { path: string; parm: string } | null = null;
+/** Copy Parameter: where it came from (for references) and its evaluated value (for Paste Value). */
+let parmClipboard: { path: string; parm: string; value: unknown } | null = null;
+const isLocked = (n: Node, name: string) => !!n.lockedParms?.includes(name);
+/** Stores an inferred multiparm count before removing the instance values it was inferred from. */
+const pinCount = (n: Node, d: ParmDef) => {
+  const m = d.multi ? n.parmDef(d.multi) : undefined;
+  if (m && !(m.name in n.parms)) n.parms[m.name] = multiCount(m, n);
+};
+const storage = (): Storage | null => { try { return globalThis.localStorage ?? null; } catch { return null; } };
 
 export class ParmsPane {
   private app: App;
@@ -36,6 +49,7 @@ export class ParmsPane {
   private node: Node | null = null;
   private folder = new Map<string, string>(); // node type + folder path -> active sub-folder
   private showExpr = new Set<string>(); // node id + parm: show expression text instead of the value
+  private closed = new Set<string>(); // collapsed folder sections (node type + path) and multiparm instances (node id + parm + number)
   private scrubbing = false;
   private off: (() => void)[] = [];
 
@@ -90,8 +104,10 @@ export class ParmsPane {
     const gear = h('button', { className: 'icon-btn', title: 'Parameter interface', 'aria-label': 'Parameter interface' }, '⚙');
     gear.addEventListener('click', (e) => showMenu(this.gearMenu(n), e.clientX, e.clientY));
     const help = h('button', { className: 'icon-btn', title: 'Help', 'aria-label': 'Help', onclick: () => this.app.run('help.node') }, '?');
+    const lang = n.exprLang && n.exprLang !== 'hscript' ? n.exprLang : '';
+    const badge = lang ? h('span', { className: 'langbadge', title: `Parameter expressions on this node are ${lang} (gear menu > Expression Language)` }, lang === 'python' ? 'Py' : lang) : null;
     this.root.append(
-      h('div', { className: 'ph' }, h('span', { className: 'ph-ico', innerHTML: iconSvg(def.icon, def.label) }), h('span', { className: 'ptype' }, def.label), name, gear, help),
+      h('div', { className: 'ph' }, h('span', { className: 'ph-ico', innerHTML: iconSvg(def.icon, def.label) }), h('span', { className: 'ptype' }, def.label), badge, name, gear, help),
       h('div', { className: 'perror', hidden: true }),
     );
     this.updateStatus();
@@ -102,13 +118,21 @@ export class ParmsPane {
     if (n.def.type === 'attribwrangle' || n.spare.length) this.root.append(this.spareHint(n));
   }
 
-  /** Rows of folder `prefix`, then tabs for its sub-folders ('A/B' nests B inside A). */
+  /** Rows of folder `prefix`, then its sub-folders: collapsible sections, then tabs ('A/B' nests B inside A). */
   private group(n: Node, all: ParmDef[], p: Record<string, any>, errs: Record<string, string>, prefix: string): HTMLElement {
     const box = h('div', { className: 'prows' });
     const inside = all.filter((d) => !prefix || d.folder === prefix || d.folder?.startsWith(prefix + '/'));
     const rest = (d: ParmDef) => (d.folder ?? '').slice(prefix ? prefix.length + 1 : 0);
-    for (const d of inside) if (!rest(d)) box.append(this.row(n, d, p, errs));
-    const subs = [...new Set(inside.map((d) => rest(d).split('/')[0]).filter(Boolean))];
+    for (const d of inside) if (!rest(d) && !d.multi) box.append(d.type === 'multi' ? this.multiBlock(n, d, all, p, errs) : this.row(n, d, p, errs));
+    const folders = [...new Set(inside.map((d) => rest(d).split('/')[0]).filter(Boolean))];
+    const collapsible = (f: string) => inside.some((d) => d.collapsible && rest(d) === f);
+    for (const f of folders.filter(collapsible)) {
+      const path = prefix ? `${prefix}/${f}` : f, key = n.type + '|' + path, open = !this.closed.has(key);
+      const head = h('button', { className: 'fold-head', 'aria-expanded': open }, h('span', { className: 'fold-arrow' }, open ? '▾' : '▸'), f);
+      head.addEventListener('click', () => { if (!this.closed.delete(key)) this.closed.add(key); this.render(); });
+      box.append(h('div', { className: 'fold-sec' }, head, open ? this.group(n, all, p, errs, path) : null));
+    }
+    const subs = folders.filter((f) => !collapsible(f));
     if (!subs.length) return box;
     const key = n.type + '|' + prefix;
     let active = this.folder.get(key);
@@ -120,6 +144,28 @@ export class ParmsPane {
       tabs.append(t);
     }
     box.append(tabs, h('div', { className: 'folder-body', role: 'tabpanel' }, this.group(n, all, p, errs, prefix ? `${prefix}/${active}` : active)));
+    return box;
+  }
+
+  /** Multiparm block: the count row (+ / − / Clear), then one numbered, collapsible block per instance. */
+  private multiBlock(n: Node, d: ParmDef, all: ParmDef[], p: Record<string, any>, errs: Record<string, string>): HTMLElement {
+    const box = h('div', { className: 'pmulti' }, this.row(n, d, p, errs));
+    const locked = isLocked(n, d.name);
+    const op = (label: string, title: string, fn: () => void) => h('button', {
+      className: 'icon-btn', title, 'aria-label': title, disabled: locked,
+      onclick: () => { fn(); this.app.scene.touch(); this.app.changed(); this.render(); },
+    }, label);
+    for (let i = 1, count = multiCount(d, n); i <= count; i++) {
+      const key = `${n.id}|${d.name}|${i}`, open = !this.closed.has(key);
+      const first = Object.values(p[d.name]?.[i - 1] ?? {}).find((v) => typeof v === 'string' && v); // names the instance while collapsed
+      const tog = h('button', { className: 'pinst-tog', 'aria-expanded': open, title: open ? 'Collapse' : 'Expand' }, open ? '▾' : '▸');
+      tog.addEventListener('click', () => { if (!this.closed.delete(key)) this.closed.add(key); this.render(); });
+      const head = h('div', { className: 'pinst-head' }, tog, h('span', { className: 'pinst-num' }, String(i)),
+        h('span', { className: 'pinst-sum' }, open ? '' : String(first ?? '')),
+        op('+', `Insert an instance before ${i}`, () => insertInstance(n, d, i)), op('✕', `Remove instance ${i}`, () => removeInstance(n, d, i)));
+      const rows = open ? all.filter((x) => x.multi === d.name && x.inst === i).map((x) => this.row(n, x, p, errs)) : [];
+      box.append(h('div', { className: 'pinst' + (open ? '' : ' closed'), role: 'group', 'aria-label': `${d.label} ${i}` }, head, ...rows));
+    }
     return box;
   }
 
@@ -142,13 +188,59 @@ export class ParmsPane {
   }
 
   private gearMenu(n: Node): MenuItem[] {
+    const sc = this.app.scene, store = storage(), presets = store ? readPresets(store, n.type) : {}, names = Object.keys(presets);
+    const edit = (fn: () => void) => { fn(); sc.touch(); this.app.changed(); this.render(); };
+    const locked = () => n.allParms().filter((d) => isLocked(n, d.name));
+    const list = (fn: (name: string) => void): MenuItem[] => (names.length ? names.map((name) => ({ label: name, action: () => fn(name) })) : [{ label: 'No presets', disabled: true }]);
     return [
       { label: 'Edit Parameter Interface…', action: () => this.editInterface(n) },
       { label: 'Add Spare Parameter…', action: () => this.addSpare(n) },
       { label: 'Delete Spare Parameters', disabled: !n.spare.length, action: () => { n.spare = []; this.app.changed(); this.render(); } },
       '-',
-      { label: 'Revert All to Defaults', action: () => { n.parms = {}; n.channels = {}; this.app.scene.touch(); this.app.changed(); this.render(); } },
+      { label: 'Save Preset…', disabled: !store, action: () => void this.savePreset(n) },
+      { label: 'Load Preset', submenu: list((name) => edit(() => applyPreset(n, presets[name], locked()))) },
+      { label: 'Delete Preset', submenu: list((name) => { delete presets[name]; if (this.writePresets(n, presets)) this.app.status(`Deleted preset "${name}"`); }) },
+      { label: 'Export Presets…', disabled: !names.length, action: () => download(`${n.def.type}.presets.json`, JSON.stringify({ type: n.type, presets }, null, 1), 'application/json') },
+      { label: 'Import Presets…', disabled: !store, action: () => void this.importPresets(n) },
+      '-',
+      { label: 'Expression Language', submenu: ['hscript', ...Object.keys(exprLanguages).filter((l) => l !== 'hscript')].map((l) => ({
+        label: l === 'hscript' ? 'HScript' : l === 'python' ? 'Python' : l, checked: (n.exprLang || 'hscript') === l,
+        action: () => edit(() => { n.exprLang = l === 'hscript' ? undefined : l; }),
+      })) },
+      '-',
+      { label: 'Revert All to Defaults', action: () => edit(() => applyPreset(n, { parms: {} }, locked())) },
     ];
+  }
+
+  private writePresets(n: Node, presets: Record<string, ParmPreset>): boolean {
+    try {
+      writePresets(storage()!, n.type, presets);
+      return true;
+    } catch (e) {
+      this.app.status(`Could not store presets: ${(e as Error).message}`, 'error');
+      return false;
+    }
+  }
+
+  private async savePreset(n: Node): Promise<void> {
+    const r = await formDialog(`Save Preset — ${n.def.label}`, [{ name: 'name', label: 'Preset Name', value: n.name }]);
+    const name = r?.name.trim();
+    if (!name) return;
+    const presets = readPresets(storage()!, n.type);
+    presets[name] = makePreset(n);
+    if (this.writePresets(n, presets)) this.app.status(`Saved preset "${name}" for ${n.def.label} nodes`);
+  }
+
+  /** Merges presets from a file written by Export Presets (or a bare { name: preset } object). */
+  private async importPresets(n: Node): Promise<void> {
+    const f = await pickFile('.json,application/json');
+    if (!f) return;
+    let data: any;
+    try { data = JSON.parse(await f.text()); } catch { return this.app.status(`${f.name} is not JSON`, 'error'); }
+    if (data?.type && data.type !== n.type) return this.app.status(`${f.name} holds presets for ${data.type}, not ${n.type}`, 'error');
+    const found = Object.entries(data && typeof data === 'object' ? data.presets ?? data : {}).filter((e): e is [string, ParmPreset] => isPreset(e[1]));
+    if (!found.length) return this.app.status(`No presets found in ${f.name}`, 'warn');
+    if (this.writePresets(n, { ...readPresets(storage()!, n.type), ...Object.fromEntries(found) })) this.app.status(`Imported ${found.length} preset(s)`);
   }
 
   private async addSpare(n: Node): Promise<void> {
@@ -168,17 +260,21 @@ export class ParmsPane {
     this.render();
   }
 
-  /** Simplified Type Properties: edit, reorder, rename and delete the node's spare parameters. */
+  /**
+   * Simplified Type Properties: edit, reorder, rename and delete the node's spare parameters. Parameters named with '#'
+   * right after a Multiparm Block are its instance template.
+   */
   private editInterface(n: Node): void {
-    const work: ParmDef[] = n.spare.map((d) => ({ ...d, default: structuredClone(d.default), menu: d.menu && [...d.menu] }));
-    const orig = new Map(work.map((w, i) => [w, n.spare[i]]));
+    const from = n.spare.flatMap((d) => (d.type === 'multi' ? [d, ...(d.template ?? [])] : [d])); // originals, parallel to the unfolded list
+    const work: ParmDef[] = unfoldSpare(n.spare).map((d) => ({ ...d, default: structuredClone(d.default), menu: d.menu && [...d.menu] }));
+    const orig = new Map(work.map((w, i) => [w, from[i]]));
     let sel = 0;
     const list = h('div', { className: 'pi-list', role: 'listbox', 'aria-label': 'Spare parameters' });
     const form = h('div', { className: 'pi-form' });
-    const msg = h('div', { className: 'pi-msg muted' }, `Only spare parameters can be edited; built-in ${n.def.label} parameters are fixed.`);
+    const msg = h('div', { className: 'pi-msg muted' }, `Only spare parameters can be edited; built-in ${n.def.label} parameters are fixed. Parameters named with # after a multi parameter are repeated per instance.`);
     const draw = () => {
       sel = Math.max(0, Math.min(sel, work.length - 1));
-      list.replaceChildren(...work.map((d, i) => h('div', { className: 'pi-item' + (i === sel ? ' on' : ''), role: 'option', 'aria-selected': i === sel, onclick: () => { sel = i; draw(); } },
+      list.replaceChildren(...work.map((d, i) => h('div', { className: 'pi-item' + (i === sel ? ' on' : '') + (d.name.includes('#') ? ' sub' : ''), role: 'option', 'aria-selected': i === sel, onclick: () => { sel = i; draw(); } },
         d.type === 'separator' ? '———' : d.label || d.name, h('span', { className: 'muted' }, `  ${d.name} · ${d.type}`))));
       form.replaceChildren();
       const d = work[sel];
@@ -189,28 +285,37 @@ export class ParmsPane {
         i.addEventListener('change', () => { set(i.value); draw(); });
         field(label, i);
       };
-      text('Name', d.name, (v) => { d.name = v.trim().replace(/\W/g, '_') || d.name; });
+      const select = (label: string, options: [string, string][], value: string, set: (v: string) => void) => {
+        const s = h('select', {}, ...options.map(([v, text]) => h('option', { value: v, selected: v === value }, text)));
+        s.addEventListener('change', () => { set(s.value); draw(); });
+        field(label, s);
+      };
+      text('Name', d.name, (v) => { d.name = v.trim().replace(/[^\w#]/g, '_') || d.name; });
       text('Label', d.label, (v) => { d.label = v; });
-      const type = h('select', {}, ...TYPES.map((t) => h('option', { value: t, selected: t === d.type }, t)));
-      type.addEventListener('change', () => { d.type = type.value as ParmType; d.default = parseDefault(d.type, fmtDefault(d.default), d.menu); draw(); });
-      field('Type', type);
+      select('Type', TYPES.map((t) => [t, t]), d.type, (v) => { d.type = v as ParmType; d.default = parseDefault(d.type, fmtDefault(d.default), d.menu); });
       if (d.type === 'menu') text('Menu Items', (d.menu ?? []).join(', '), (v) => { d.menu = v.split(',').map((s) => s.trim()).filter(Boolean); d.default = parseDefault('menu', String(d.default), d.menu); });
-      if (!['ramp', 'button', 'separator', 'label'].includes(d.type)) text('Default', fmtDefault(d.default), (v) => { d.default = parseDefault(d.type, v, d.menu); });
+      if (!['ramp', 'button', 'separator', 'label'].includes(d.type)) text(d.type === 'multi' ? 'Default Instances' : 'Default', fmtDefault(d.default), (v) => { d.default = parseDefault(d.type, v, d.menu); });
       const bound = (v: string) => (v.trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : undefined);
       if (d.type === 'float' || d.type === 'int') {
         text('Range Min', d.min?.toString() ?? '', (v) => { d.min = bound(v); });
         text('Range Max', d.max?.toString() ?? '', (v) => { d.max = bound(v); });
+        select('Hard Limits', [['', 'None'], ['min', 'Min'], ['max', 'Max'], ['both', 'Min and Max']], d.hard ?? '', (v) => { d.hard = (v || undefined) as ParmDef['hard']; });
       }
-      text('Folder', d.folder ?? '', (v) => { d.folder = v.trim().replace(/^\/+|\/+$/g, '') || undefined; });
+      if (!d.name.includes('#')) { // instance parms always sit in their block's folder
+        text('Folder', d.folder ?? '', (v) => { d.folder = v.trim().replace(/^\/+|\/+$/g, '') || undefined; });
+        if (d.folder) select('Folder Type', [['', 'Tabs'], ['1', 'Collapsible']], d.collapsible ? '1' : '', (v) => { d.collapsible = !!v || undefined; });
+      }
       text('Help', d.help ?? '', (v) => { d.help = v.trim() || undefined; });
     };
     const tool = (label: string, title: string, fn: () => void) => h('button', { className: 'icon-btn', title, 'aria-label': title, onclick: () => { fn(); draw(); } }, label);
     const swap = (a: number, b: number) => { if (b >= 0 && b < work.length) { [work[a], work[b]] = [work[b], work[a]]; sel = b; } };
     const tools = h('div', { className: 'pi-tools' },
-      tool('+', 'Add parameter', () => {
+      tool('+', 'Add parameter (inside a multi parameter when one or its instance parameters are selected)', () => {
+        const inBlock = !!work[sel] && (work[sel].type === 'multi' || work[sel].name.includes('#'));
+        const name = (i: number) => 'parm' + i + (inBlock ? '#' : '');
         let i = 1;
-        while (n.def.parms.some((p) => p.name === 'parm' + i) || work.some((p) => p.name === 'parm' + i)) i++;
-        work.splice(sel + 1, 0, { name: 'parm' + i, label: 'Parm ' + i, type: 'float', default: 0, folder: work[sel]?.folder });
+        while (n.def.parms.some((p) => p.name === name(i)) || work.some((p) => p.name === name(i))) i++;
+        work.splice(sel + 1, 0, { name: name(i), label: 'Parm ' + i, type: 'float', default: 0, folder: inBlock ? undefined : work[sel]?.folder });
         sel = Math.min(sel + 1, work.length - 1);
       }),
       tool('▲', 'Move up', () => swap(sel, sel - 1)),
@@ -218,23 +323,36 @@ export class ParmsPane {
       tool('✕', 'Delete parameter', () => { work.splice(sel, 1); }));
     const close = () => overlay.remove();
     const accept = () => {
+      const fail = (text: string) => void ((msg.textContent = text), msg.classList.add('err'));
       const names = work.map((w) => w.name);
       const bad = names.find((x, i) => names.indexOf(x) !== i || n.def.parms.some((p) => p.name === x));
-      if (bad) return void ((msg.textContent = `Parameter name "${bad}" is used twice.`), msg.classList.add('err'));
-      // carry values and keys over renames; new or retyped parms start at their default
+      if (bad) return fail(`Parameter name "${bad}" is used twice.`);
+      let spare: ParmDef[];
+      try { spare = foldSpare(work); } catch (e) { return fail((e as Error).message); }
+      // carry values and keys over renames, instance by instance; new or retyped parms start at their default
+      const inst = (t: ParmDef, i: number) => ({ ...t, name: t.name.replaceAll('#', String(i)) });
+      const pairs: [ParmDef, ParmDef][] = [];
+      for (const w of spare) {
+        const o = orig.get(w);
+        if (!o || o.type !== w.type) continue;
+        pairs.push([o, w]);
+        for (let i = 1, count = w.type === 'multi' ? multiCount(o, n) : 0; i <= count; i++)
+          for (const t of w.template ?? []) {
+            const ot = orig.get(t);
+            if (ot?.type === t.type) pairs.push([inst(ot, i), inst(t, i)]);
+          }
+      }
       const parms = { ...n.parms }, chans = { ...n.channels };
-      for (const s of n.spare) {
+      for (const s of expandParms(n.spare, n)) {
         delete n.parms[s.name];
         for (const c of channelNames(s)) delete n.channels[c];
       }
-      for (const w of work) {
-        const o = orig.get(w);
-        if (!o || o.type !== w.type) continue;
+      for (const [o, w] of pairs) {
         if (o.name in parms) n.parms[w.name] = parms[o.name];
         const nc = channelNames(w);
         channelNames(o).forEach((c, i) => { if (chans[c]) n.channels[nc[i]] = chans[c]; });
       }
-      n.spare = work;
+      n.spare = spare;
       this.app.scene.touch();
       this.app.changed();
       this.render();
@@ -269,7 +387,11 @@ export class ParmsPane {
   // ------------------------------------------------------------------------------------ rows
 
   private set(n: Node, d: ParmDef, v: ParmValue, commit = true): void {
-    this.app.scene.setParm(n, d.name, v);
+    try {
+      this.app.scene.setParm(n, d.name, typeof v === 'number' ? clampParm(d, v) : v);
+    } catch (e) {
+      return this.app.status((e as Error).message, 'error');
+    }
     this.app.changed(commit);
   }
 
@@ -294,12 +416,20 @@ export class ParmsPane {
     const comps = Array.isArray(raw) ? raw : [raw];
     const chans = channelNames(d);
     const ekey = n.id + '.' + d.name;
+    const locked = isLocked(n, d.name);
     const hasExpr = chans.length > 0 && comps.some(isExpr);
-    const changed = (d.name in n.parms && JSON.stringify(n.parms[d.name]) !== JSON.stringify(d.default)) || chans.some((c) => n.channels[c]?.length);
-    const tip = `${d.label}  (${d.name})${d.help ? '\n' + d.help : ''}${hasExpr ? `\nClick the label to show the ${this.showExpr.has(ekey) ? 'value' : 'expression'}.` : ''}`;
+    const changed = d.type === 'multi' ? multiCount(d, n) !== Number(d.default)
+      : (d.name in n.parms && JSON.stringify(n.parms[d.name]) !== JSON.stringify(d.default)) || chans.some((c) => n.channels[c]?.length);
+    const tip = [
+      d.label,
+      `Parameter: ${d.name}${d.type === 'multi' ? ' (number of instances)' : chans.length > 1 ? `    Channels: ${chans.join(' ')}` : ''}`,
+      d.help,
+      locked && 'Locked: right-click > Lock Parameter to unlock.',
+      hasExpr && `Click the label to show the ${this.showExpr.has(ekey) ? 'value' : 'expression'}.`,
+    ].filter(Boolean).join('\n');
     const label = h('label', { className: 'pl' + (changed ? ' changed' : '') + (hasExpr ? ' exprlabel' : ''), title: tip }, d.label);
     const fields = h('div', { className: 'pf' });
-    const row = h('div', { className: 'prow' + (d.type === 'code' || d.type === 'ramp' ? ' wide' : '') }, label, fields);
+    const row = h('div', { className: 'prow' + (d.type === 'code' || d.type === 'ramp' ? ' wide' : '') + (locked ? ' locked' : '') }, label, fields);
     const menu = (e: MouseEvent, k = 0) => { e.preventDefault(); showMenu(this.parmMenu(n, d, k), e.clientX, e.clientY); };
     const ctrlE = (k: number) => (e: KeyboardEvent) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e') { e.preventDefault(); void this.editExpr(n, d, k); } };
     label.addEventListener('contextmenu', (e) => menu(e));
@@ -325,7 +455,8 @@ export class ParmsPane {
         }
       }
       inp.addEventListener('change', () => {
-        const v = parse(inp.value);
+        let v = parse(inp.value);
+        if (typeof v === 'number' && chans.length === 1) v = clampParm(d, v);
         if (keyed && typeof v === 'number') sc.setKey(n, chan, sc.frame, v);
         else setComponent(n, d, k, v);
         this.app.changed();
@@ -342,13 +473,29 @@ export class ParmsPane {
         fields.classList.add('nums');
         const inp = num(0);
         fields.append(inp);
-        if (d.min !== undefined && d.max !== undefined && typeof raw === 'number' && !n.channels[d.name]?.length) {
-          const slider = h('input', { type: 'range', min: String(d.min), max: String(d.max), step: d.type === 'int' ? '1' : 'any', value: String(raw), 'aria-label': d.label });
+        if (d.min !== undefined && d.max !== undefined) {
+          // animated values move the slider but are edited in the field
+          const animated = typeof raw !== 'number' || !!n.channels[d.name]?.length;
+          const slider = h('input', {
+            type: 'range', min: String(d.min), max: String(d.max), step: d.type === 'int' ? '1' : 'any', value: String(animated ? p[d.name] ?? d.min : raw),
+            disabled: animated, 'aria-label': d.label, title: d.hard ? `Range ${d.min} to ${d.max} (hard ${d.hard === 'both' ? 'limits' : d.hard})` : `Range ${d.min} to ${d.max}`,
+          });
           slider.addEventListener('input', () => { inp.value = slider.value; this.set(n, d, +slider.value, false); });
           slider.addEventListener('change', () => this.app.changed());
           fields.append(slider);
         }
-        this.scrub(label, n, d, inp);
+        if (!locked) this.scrub(label, n, d, inp);
+        break;
+      }
+      case 'multi': {
+        const count = multiCount(d, n);
+        const inp = h('input', { type: 'text', className: 'mcount', value: String(count), 'aria-label': `${d.label}: number of instances` });
+        inp.addEventListener('change', () => { this.set(n, d, parse(inp.value)); this.render(); }); // setParm rejects non-numbers
+        const op = (text: string, title: string, fn: () => void) => h('button', { className: 'icon-btn', title, 'aria-label': title, onclick: () => { fn(); sc.touch(); this.app.changed(); this.render(); } }, text);
+        fields.append(inp,
+          op('+', 'Add an instance', () => insertInstance(n, d, count + 1)),
+          op('−', 'Remove the last instance', () => { if (count) removeInstance(n, d, count); }),
+          op('Clear', 'Remove all instances', () => sc.setParm(n, d.name, 0)));
         break;
       }
       case 'vec2': case 'vec3': case 'vec4': case 'color': {
@@ -445,6 +592,8 @@ export class ParmsPane {
         fields.append(this.rampWidget(n, d, isRamp(raw) ? raw : defaultRamp()));
         break;
     }
+    // locked: every control is disabled; the label's menu still offers Lock Parameter to unlock
+    if (locked) for (const el of fields.querySelectorAll<HTMLInputElement>('input, select, textarea, button, canvas')) { el.disabled = true; el.inert = true; }
     return row;
   }
 
@@ -460,6 +609,7 @@ export class ParmsPane {
         let v = start + (m.clientX - x0) * step * (m.shiftKey ? 10 : 1) * (m.ctrlKey ? 0.1 : 1);
         v = d.type === 'int' ? Math.round(v) : Math.round(v * 1e4) / 1e4;
         if (d.min !== undefined && d.type === 'int') v = Math.max(d.min, v);
+        v = clampParm(d, v);
         inp.value = String(v);
         this.set(n, d, v, false);
       }, () => {
@@ -473,7 +623,7 @@ export class ParmsPane {
   private ladder(inp: HTMLInputElement, n: Node, d: ParmDef, k: number): void {
     inp.addEventListener('mousedown', (e) => { if (e.button === 1) e.preventDefault(); }); // no autoscroll / focus
     inp.addEventListener('pointerdown', (e) => {
-      if (e.button !== 1) return;
+      if (e.button !== 1 || isLocked(n, d.name)) return;
       e.preventDefault();
       const sc = this.app.scene, chan = channelNames(d)[k], keyed = !!n.channels[chan]?.length;
       const raw = n.parms[d.name] ?? d.default, cur = Array.isArray(raw) ? raw[k] : raw;
@@ -503,6 +653,7 @@ export class ParmsPane {
         pick(m);
         v = base + Math.round((m.clientX - x0) / 10) * steps[idx];
         v = d.type === 'int' ? Math.round(v) : Math.round(v * 1e6) / 1e6;
+        if (parmSize(d.type) === 1) v = clampParm(d, v);
         cells[idx].dataset.v = inp.value = fmt(v);
         if (keyed) sc.setKey(n, chan, sc.frame, v);
         else setComponent(n, d, k, v);
@@ -517,43 +668,60 @@ export class ParmsPane {
   }
 
   private parmMenu(n: Node, d: ParmDef, k = 0): MenuItem[] {
-    const sc = this.app.scene, chans = channelNames(d);
+    const sc = this.app.scene, chans = channelNames(d), locked = isLocked(n, d.name), clip = parmClipboard;
     const hasKeys = chans.some((c) => n.channels[c]?.length);
     const onKey = chans.some((c) => n.channels[c]?.some((key) => key.f === sc.frame));
+    const refable = NUMERIC.includes(d.type) || ['toggle', 'string', 'path'].includes(d.type);
     const parent = n.parent?.owner;
+    const edit = (fn: () => void) => {
+      try { fn(); } catch (e) { this.app.status((e as Error).message, 'error'); }
+      sc.touch();
+      this.app.changed();
+      this.render();
+    };
     const items: MenuItem[] = [
-      { label: 'Set Keyframe', key: 'Alt+LMB', disabled: !chans.length, action: () => this.keyAll(n, d) },
-      { label: 'Remove Keyframe', disabled: !onKey, action: () => {
+      { label: 'Revert to Default', disabled: locked, action: () => edit(() => { pinCount(n, d); revertParm(n, d); }) },
+      { label: 'Lock Parameter', checked: locked, disabled: d.type === 'button', action: () => edit(() => {
+        const s = new Set(n.lockedParms);
+        if (!s.delete(d.name)) s.add(d.name);
+        n.lockedParms = s.size ? [...s] : undefined;
+      }) },
+      '-',
+      { label: 'Set Keyframe', key: 'Alt+LMB', disabled: !chans.length || locked, action: () => this.keyAll(n, d) },
+      { label: 'Delete Keyframe', disabled: !onKey || locked, action: () => edit(() => {
+        pinCount(n, d);
         for (const c of chans) {
           const ks = n.channels[c]?.filter((key) => key.f !== sc.frame);
           if (ks?.length) n.channels[c] = ks;
           else delete n.channels[c];
         }
-        sc.touch();
-        this.app.changed();
+      }) },
+      { label: 'Delete Channels', disabled: !hasKeys || locked, action: () => edit(() => { pinCount(n, d); sc.deleteChannels(n, d); }) },
+      '-',
+      { label: 'Edit Expression…', key: 'Ctrl+E', disabled: !refable || locked || !!n.channels[chans[k]]?.length, action: () => void this.editExpr(n, d, k) },
+      '-',
+      { label: 'Copy Parameter', disabled: d.type === 'multi' || d.type === 'button', action: () => {
+        let value: unknown;
+        try { value = sc.parm(n, d.name); } catch { value = n.parms[d.name] ?? d.default; }
+        parmClipboard = { path: n.path(), parm: d.name, value };
       } },
-      { label: 'Delete Channels', disabled: !hasKeys, action: () => { sc.deleteChannels(n, d); this.app.changed(); } },
-      { label: 'Revert to Default', action: () => { delete n.parms[d.name]; sc.deleteChannels(n, d); this.app.changed(); this.render(); } },
-      '-',
-      { label: 'Edit Expression…', key: 'Ctrl+E', disabled: !(NUMERIC.includes(d.type) || ['toggle', 'string', 'path'].includes(d.type)) || !!n.channels[chans[k]]?.length, action: () => void this.editExpr(n, d, k) },
-      '-',
-      { label: 'Copy Parameter', action: () => { parmClipboard = { path: n.path(), parm: d.name }; } },
-      { label: 'Paste Relative References', disabled: !parmClipboard, action: () => {
-        const src = sc.node(parmClipboard!.path);
-        if (!src) return;
+      { label: 'Paste Value', disabled: !clip || locked || d.type === 'multi' || d.type === 'button', action: () => edit(() => this.pasteValue(n, d, clip!.value)) },
+      { label: 'Paste Relative Reference', disabled: !clip || locked || !refable, action: () => {
+        const src = sc.node(clip!.path);
+        if (!src) return this.app.status(`${clip!.path} no longer exists`, 'warn');
         const rel = relPath(n, src);
-        const sd = src.parmDef(parmClipboard!.parm);
+        const sd = src.parmDef(clip!.parm);
         const size = parmSize(d.type);
-        const ref = (k: number) => `ch("${rel}/${sd ? channelNames(sd)[k] ?? sd.name : parmClipboard!.parm}")`;
-        this.set(n, d, size > 1 ? Array.from({ length: size }, (_, k) => ref(k)) : d.type === 'string' ? '`chs("' + rel + '/' + parmClipboard!.parm + '")`' : ref(0));
+        const ref = (k: number) => `ch("${rel}/${sd ? channelNames(sd)[k] ?? sd.name : clip!.parm}")`;
+        this.set(n, d, size > 1 ? Array.from({ length: size }, (_, k) => ref(k)) : d.type === 'string' || d.type === 'path' ? '`chs("' + rel + '/' + clip!.parm + '")`' : ref(0));
         this.render();
       } },
     ];
-    if (parent && parent.net && parent.context === n.context && (parent.def.type === 'subnet' || parent.def.asset || parent.def.childContext === n.context))
+    if (parent && parent.net && parent.context === n.context && d.type !== 'multi' && (parent.def.type === 'subnet' || parent.def.asset || parent.def.childContext === n.context))
       items.push('-', { label: `Promote to ${parent.name}`, action: () => {
         let name = d.name;
         for (let i = 2; parent.parmDef(name); i++) name = d.name + i;
-        parent.spare.push({ ...d, name, hideWhen: undefined, folder: undefined });
+        parent.spare.push({ ...d, name, hideWhen: undefined, folder: undefined, multi: undefined, inst: undefined });
         const size = parmSize(d.type);
         if (size > 1) parent.parms[name] = n.parms[d.name] ?? d.default;
         const ref = (k: number) => `ch("../${size > 1 ? channelNames({ ...d, name })[k] : name}")`;
@@ -562,6 +730,18 @@ export class ParmsPane {
         this.render();
       } });
     return items;
+  }
+
+  /** Paste Value: the copied (evaluated) value, component by component; keyed components get a key at this frame. */
+  private pasteValue(n: Node, d: ParmDef, v: unknown): void {
+    const sc = this.app.scene, chans = channelNames(d), at = (k: number) => (Array.isArray(v) ? v[k] ?? v[0] : v);
+    if (d.type === 'ramp') return void (isRamp(v) && sc.setParm(n, d.name, structuredClone(v)));
+    if (!chans.length) return sc.setParm(n, d.name, String(at(0)));
+    chans.forEach((c, k) => {
+      const x = Number(at(k)) || 0;
+      if (n.channels[c]?.length) sc.setKey(n, c, sc.frame, x);
+      else setComponent(n, d, k, d.type === 'toggle' ? !!x : chans.length === 1 ? clampParm(d, x) : x);
+    });
   }
 
   // ------------------------------------------------------------------------------------ ramp widget
@@ -653,7 +833,7 @@ export class ParmsPane {
 }
 
 // binary files are stored as data URLs; readers sniff the decoded bytes (src/core/fileio.ts)
-const BINARY_FILE = /\.(png|jpe?g|exr|hdr|webp|tiff?|fbx|abc|glb|stl|ply|bgeo|usdc|usdz|wav|mp3|ogg|bin)$/i;
+const BINARY_FILE = /\.(png|jpe?g|exr|hdr|webp|tiff?|fbx|abc|glb|stl|ply|bgeo|usdc|usdz|wav|mp3|ogg|flac|m4a|aac|opus|weba|bin)$/i;
 
 function toDataURL(f: File): Promise<string> {
   return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result)); r.onerror = rej; r.readAsDataURL(f); });

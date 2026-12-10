@@ -1,7 +1,7 @@
 // Node pack: kinefx — skeletons as geometry, rigging, motion clips, glTF characters and packed crowd agents.
 // Helpers live in src/kinefx/*; conventions are documented in src/kinefx/skeleton.ts and skin.ts.
 import { Color, Euler, Matrix4, Quaternion, Vector3 } from 'three';
-import { defineSop, P, type ParmDef } from '../core/scene.ts';
+import { defineSop, P } from '../core/scene.ts';
 import { Geometry } from '../core/geometry.ts';
 import { rng } from '../core/expr.ts';
 import { buildObject, examples } from '../core/examples.ts';
@@ -108,21 +108,20 @@ defineSop({
   },
 });
 
-const POSE_SLOTS = 6;
 defineSop({
   type: 'rigpose', label: 'Rig Pose', category: 'Rigging', icon: 'bone', inputs: 1, minInputs: 1,
-  parms: Array.from({ length: POSE_SLOTS }, (_, k): ParmDef[] => [
-    P.string(`joint${k + 1}`, `Joint ${k + 1}`, '', { help: 'Joint name or space-separated glob patterns (l_* spine)' }),
-    P.vec3(`r${k + 1}`, 'Rotate', [0, 0, 0], { hideWhen: (p) => !p[`joint${k + 1}`] }),
-    P.vec3(`t${k + 1}`, 'Translate', [0, 0, 0], { hideWhen: (p) => !p[`joint${k + 1}`] }),
-  ]).flat(),
-  help: "Poses joints by name: each slot rotates (degrees, XYZ, in the joint's own frame) and translates the matching joints; children follow. Keyframe the Rotate / Translate channels to animate.",
+  parms: [P.multi('joints', 'Transformations', [
+    P.string('joint#', 'Joint #', '', { help: 'Joint name or space-separated glob patterns (l_* spine)' }),
+    P.vec3('r#', 'Rotate', [0, 0, 0]),
+    P.vec3('t#', 'Translate', [0, 0, 0]),
+  ], { default: 1 })],
+  help: "Poses joints by name: each transformation rotates (degrees, XYZ, in the joint's own frame) and translates the matching joints; children follow. Keyframe the Rotate / Translate channels to animate.",
   cook([src], p) {
     needSkel(src);
     const sk = skelOf(src), L = localsOf(sk, worldOf(src)), e = new Euler();
-    for (let k = 1; k <= POSE_SLOTS; k++) {
-      if (!String(p[`joint${k}`]).trim()) continue;
-      const match = globMatcher(p[`joint${k}`]), r = p[`r${k}`], t = p[`t${k}`];
+    for (const { joint, r, t } of p.joints) {
+      if (!String(joint).trim()) continue;
+      const match = globMatcher(joint);
       const m = new Matrix4().makeTranslation(t[0], t[1], t[2]).multiply(new Matrix4().makeRotationFromEuler(e.set(r[0] * DEG, r[1] * DEG, r[2] * DEG)));
       sk.names.forEach((n, j) => match(n) && L[j].multiply(m));
     }
@@ -130,21 +129,17 @@ defineSop({
   },
 });
 
-const IK_SLOTS = 4;
 defineSop({
   type: 'ikchains', label: 'IK Chains', category: 'Rigging', icon: 'bone', inputs: 3, minInputs: 1,
   inputLabels: ['Skeleton', 'Goals (points named like the tip joint)', 'Poles (points named like the middle joint)'],
   parms: [
     P.toggle('keeptip', 'Keep Tip Orientation', true, { help: 'The tip joint (foot, hand) keeps its world rotation' }),
-    ...Array.from({ length: IK_SLOTS }, (_, k): ParmDef[] => {
-      const off = (p: Record<string, any>) => !p[`tip${k + 1}`];
-      return [
-        P.string(`tip${k + 1}`, `Tip Joint ${k + 1}`, '', { help: 'End of a two-bone chain (its parent and grandparent bend)' }),
-        P.vec3(`goal${k + 1}`, 'Goal', [0, 0, 0], { hideWhen: off, help: "Used when input 2 has no point with the tip joint's name" }),
-        P.float(`twist${k + 1}`, 'Twist', 0, { hideWhen: off, help: 'Rotates the bend plane about the root→goal axis (degrees)' }),
-        P.float(`blend${k + 1}`, 'Blend', 1, { hideWhen: off, min: 0, max: 1 }),
-      ];
-    }).flat(),
+    P.multi('chains', 'Chains', [
+      P.string('tip#', 'Tip Joint #', '', { help: 'End of a two-bone chain (its parent and grandparent bend)' }),
+      P.vec3('goal#', 'Goal', [0, 0, 0], { help: "Used when input 2 has no point with the tip joint's name" }),
+      P.float('twist#', 'Twist', 0, { help: 'Rotates the bend plane about the root→goal axis (degrees)' }),
+      P.float('blend#', 'Blend', 1, { min: 0, max: 1 }),
+    ], { default: 1 }),
   ],
   help: 'Two-bone IK: for each tip joint, rotates its grandparent and parent so the tip reaches the goal. Goals come from input 2 (a point named like the tip joint) or the Goal parameter; the bend plane goes through a pole point from input 3 (named like the middle joint) or the current middle joint.',
   cook([src, goals = new Geometry(), poles = new Geometry()], p, ctx) {
@@ -152,18 +147,18 @@ defineSop({
     const sk = skelOf(src), idx = nameIndex(sk);
     const gi = goals.numPoints ? nameIndex(skelOf(goals)) : null, pi = poles.numPoints ? nameIndex(skelOf(poles)) : null;
     let W = worldOf(src);
-    for (let k = 1; k <= IK_SLOTS; k++) {
-      const name = String(p[`tip${k}`]).trim();
+    for (const c of p.chains) {
+      const name = String(c.tip).trim();
       if (!name) continue;
       const tip = idx.get(name);
       if (tip === undefined) {
         ctx.warn(`No joint named "${name}"`);
         continue;
       }
-      const goal = gi?.has(name) ? new Vector3().fromArray(goals.P, gi.get(name)! * 3) : v3(p[`goal${k}`]);
+      const goal = gi?.has(name) ? new Vector3().fromArray(goals.P, gi.get(name)! * 3) : v3(c.goal);
       const midName = sk.names[sk.parent[tip]] ?? '', pole = pi?.has(midName) ? new Vector3().fromArray(poles.P, pi.get(midName)! * 3) : null;
-      const solved = twoBoneIK(sk, W, tip, goal, pole, p[`twist${k}`], p.keeptip);
-      W = p[`blend${k}`] >= 1 ? solved : blendPose(sk, W, solved, Math.max(0, p[`blend${k}`]));
+      const solved = twoBoneIK(sk, W, tip, goal, pole, c.twist, p.keeptip);
+      W = c.blend >= 1 ? solved : blendPose(sk, W, solved, Math.max(0, c.blend));
     }
     return setPose(src.clone(), sk, W);
   },

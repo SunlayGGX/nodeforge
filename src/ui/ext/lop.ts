@@ -7,7 +7,7 @@ import { DEFAULT_MATERIAL } from '../../nodes/mat.ts';
 import { lopHooks, stageFile } from '../../nodes/lop.ts';
 import { collect, triangulate, type Draw, type Lux } from '../../lop/convert.ts';
 import { attrAt, LIGHT_TYPES, Stage, tupleSize, type Attr, type PrimSpec } from '../../lop/stage.ts';
-import { defaultEngine, startRender } from '../../render/client.ts';
+import { renderViewHooks } from '../panes/renderview.ts';
 import { download, esc, h, pickFile } from '../dom.ts';
 import { registerPane } from '../panes.ts';
 import { menuContributions } from '../shell.ts';
@@ -274,26 +274,10 @@ registerPane({
   },
 });
 
-// ===================================================================================== stage render window
+// ===================================================================================== stage render
 
-let mplay: { stop(): void } | null = null;
-lopHooks.renderView = (rs, spp, maxDepth) => {
-  mplay?.stop();
-  const canvas = h('canvas', { width: rs.width, height: rs.height }), info = h('span', { className: 'muted', role: 'status' }, 'Rendering…');
-  const ctx = canvas.getContext('2d')!;
-  const job = startRender(defaultEngine(), { scene: rs, spp, maxDepth }, (p) => {
-    ctx.putImageData(new ImageData(p.pixels as Uint8ClampedArray<ArrayBuffer>, p.width, p.height), 0, 0);
-    info.textContent = `${p.samples}/${spp} spp · ${(p.ms / 1000).toFixed(1)} s · ${p.width}×${p.height}${p.done ? ' · done' : ''}`;
-  });
-  job.done.then(() => { if (job.error) info.textContent = 'Render failed: ' + job.error; });
-  const close = () => (job.stop(), win.remove(), (mplay = null));
-  const save = () => canvas.toBlob((b) => b && download('stage_render.png', b), 'image/png');
-  const win = h('div', { className: 'lop-mplay', role: 'dialog', 'aria-label': 'Stage render' },
-    h('div', { className: 'lop-mplay-bar' }, h('b', {}, 'Stage Render'), info, h('span', { className: 'grow' }),
-      h('button', { onclick: save, title: 'Save the image as PNG' }, 'Save'), h('button', { onclick: close, title: 'Close', 'aria-label': 'Close' }, '×')), canvas);
-  document.body.append(win);
-  mplay = { stop: close };
-};
+// "Render to MPlay" shows the stage in the Render View pane (snapshots, A/B wipe, region render, Save Image)
+lopHooks.renderView = (rs, spp, maxDepth) => renderViewHooks.show(rs, { spp, maxDepth, label: 'Stage' });
 
 // ===================================================================================== shelf and menus
 

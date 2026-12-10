@@ -21,17 +21,19 @@ export class BVH {
   v = 0;
   tri = -1;
 
-  /** `pos`: 9 floats per triangle. */
-  constructor(pos: Float32Array) {
-    const n = pos.length / 9;
-    const cen = new Float32Array(n * 3), tb = new Float32Array(n * 6);
+  /** `pos`: 9 floats per triangle. With `boxes` (min xyz, max xyz per primitive) it builds over those instead; then
+   * only the build arrays are valid (intersect() is for triangle BVHs). `leaf`: max primitives per leaf. */
+  constructor(pos: Float32Array, boxes?: Float32Array, leaf = LEAF) {
+    const n = boxes ? boxes.length / 6 : pos.length / 9;
+    const cen = new Float32Array(n * 3), tb = boxes ?? new Float32Array(n * 6);
     for (let i = 0; i < n; i++) {
       for (let a = 0; a < 3; a++) {
-        const x = pos[i * 9 + a], y = pos[i * 9 + 3 + a], z = pos[i * 9 + 6 + a];
-        const lo = Math.min(x, y, z), hi = Math.max(x, y, z);
-        tb[i * 6 + a] = lo;
-        tb[i * 6 + 3 + a] = hi;
-        cen[i * 3 + a] = (lo + hi) / 2;
+        if (!boxes) {
+          const x = pos[i * 9 + a], y = pos[i * 9 + 3 + a], z = pos[i * 9 + 6 + a];
+          tb[i * 6 + a] = Math.min(x, y, z);
+          tb[i * 6 + 3 + a] = Math.max(x, y, z);
+        }
+        cen[i * 3 + a] = (tb[i * 6 + a] + tb[i * 6 + 3 + a]) / 2;
       }
     }
     this.order = Uint32Array.from({ length: n }, (_, i) => i);
@@ -68,7 +70,7 @@ export class BVH {
       const cnt = end - start;
       const ext = [cmax0 - cmin0, cmax1 - cmin1, cmax2 - cmin2], cmin = [cmin0, cmin1, cmin2];
       const axis = ext[0] >= ext[1] && ext[0] >= ext[2] ? 0 : ext[1] >= ext[2] ? 1 : 2;
-      if (cnt <= LEAF || ext[axis] <= 0) {
+      if (cnt <= leaf || (ext[axis] <= 0 && leaf > 1)) { // leaf 1: coincident centroids split in half below
         this.child[node] = start;
         this.count[node] = cnt;
         continue;
@@ -110,8 +112,8 @@ export class BVH {
       this.count[node] = 0;
       todo.push(left, start, mid, left + 1, mid, end);
     }
-    this.tv = new Float32Array(n * 9);
-    for (let j = 0; j < n; j++) {
+    this.tv = new Float32Array(boxes ? 0 : n * 9);
+    for (let j = 0; j < (boxes ? 0 : n); j++) {
       const s = ord[j] * 9, d = j * 9;
       for (let a = 0; a < 3; a++) {
         this.tv[d + a] = pos[s + a];

@@ -7,7 +7,6 @@ import { formDialog, messageDialog } from './dialog.ts';
 import { download, pickFile } from './dom.ts';
 
 const EMPTY: SceneJSON = { format: 'nodeforge', version: 2, frame: 1, fps: 24, range: [1, 240], root: { nodes: [] } };
-export let currentFile = 'untitled.nfscene';
 
 /** Geometry for export: selected SOP node, or the display geometry of the selected/current object. */
 function exportGeometry(app: App): { geo: Geometry; name: string } | null {
@@ -63,14 +62,7 @@ function collapseIntoSubnet(app: App): void {
 export function registerCommands(app: App): void {
   const cmd = (id: string, label: string, run: (app: App) => void | Promise<void>, key?: string) => app.command({ id, label, run, key });
 
-  cmd('file.new', 'New', (a) => { a.load(EMPTY, 'New scene (Ctrl+Z to undo)'); currentFile = 'untitled.nfscene'; document.title = 'Nodeforge'; }, 'Ctrl+N');
-  cmd('file.open', 'Open…', async (a) => {
-    const f = await pickFile('.nfscene,.json');
-    if (!f) return;
-    a.load(JSON.parse(await f.text()), `Opened ${f.name}`);
-    currentFile = f.name;
-    document.title = `Nodeforge – ${f.name}`;
-  }, 'Ctrl+O');
+  // file.new / open / save / saveas and help.about are registered by the shell (src/ui/shell.ts)
   cmd('file.merge', 'Merge…', async (a) => {
     const f = await pickFile('.nfscene,.json');
     if (!f) return;
@@ -84,14 +76,6 @@ export function registerCommands(app: App): void {
     a.changed();
     a.status(`Merged ${nodes.length} object(s) from ${f.name}`);
   });
-  cmd('file.save', 'Save', (a) => { download(currentFile, JSON.stringify(a.scene.toJSON(), null, 1), 'application/json'); a.status(`Saved ${currentFile}`); }, 'Ctrl+S');
-  cmd('file.saveas', 'Save As…', async (a) => {
-    const r = await formDialog('Save As', [{ name: 'name', label: 'File name', value: currentFile }]);
-    if (!r) return;
-    currentFile = r.name.endsWith('.nfscene') || r.name.endsWith('.json') ? r.name : r.name + '.nfscene';
-    document.title = `Nodeforge – ${currentFile}`;
-    await a.run('file.save');
-  }, 'Ctrl+Shift+S');
   cmd('file.import.obj', 'Import Geometry (OBJ)…', async (a) => {
     const f = await pickFile('.obj');
     if (!f) return;
@@ -168,5 +152,4 @@ export function registerCommands(app: App): void {
   });
 
   cmd('help.node', 'Help for Current Node', (a) => a.emit('status', { msg: '', level: 'info', help: a.current?.type ?? null }));
-  cmd('help.about', 'About Nodeforge', () => messageDialog('About Nodeforge', `A procedural node-based 3D tool inspired by Houdini's workflow. Not affiliated with SideFX.\n${registry.size} node types registered.`));
 }

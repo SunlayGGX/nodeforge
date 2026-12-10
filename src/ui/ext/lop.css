@@ -11,6 +11,3 @@
 .sg-table td:first-child { white-space: nowrap; word-break: normal; }
 .sg-table td.t { color: var(--muted); white-space: nowrap; word-break: normal; }
 
-.lop-mplay { position: fixed; right: 24px; top: 80px; z-index: 50; display: flex; flex-direction: column; background: var(--bg2); border: 1px solid var(--line); box-shadow: 0 6px 24px #0009; }
-.lop-mplay-bar { display: flex; gap: 8px; align-items: center; padding: 4px 6px; }
-.lop-mplay canvas { display: block; max-width: 70vw; max-height: 70vh; background: #1b1b1b; }

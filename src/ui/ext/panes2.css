@@ -1,0 +1,31 @@
+/* panes2 pack: Parameter Spreadsheet and Light Linker. */
+
+/* parameter spreadsheet: sticky header row and node column */
+.ps-table { flex: 1; min-height: 0; overflow: auto; }
+.ps-table table { border-collapse: separate; border-spacing: 0; font-size: 11.5px; }
+.ps-table th, .ps-table td { padding: 1px 3px; border-right: 1px solid #262626; border-bottom: 1px solid #262626; white-space: nowrap; }
+.ps-table thead th { position: sticky; top: 0; z-index: 2; background: #3c3c3c; font-weight: 600; padding: 3px 6px; text-align: left; }
+.ps-table tbody th { position: sticky; left: 0; z-index: 1; background: #303030; text-align: left; font-weight: 500; padding: 1px 8px 1px 4px; cursor: pointer; }
+.ps-table tbody th .sp-ico { vertical-align: -3px; margin-right: 4px; }
+.ps-table tbody th.sel { background: #4a5a6b; color: #fff; }
+.ps-table thead th.corner { left: 0; z-index: 3; }
+.ps-table td input[type='text'] { width: 78px; height: 19px; padding: 0 4px; font: 11px Consolas, ui-monospace, monospace; }
+.ps-table td select { max-width: 120px; height: 20px; }
+.ps-table td.c { text-align: center; }
+.ps-table td.na { background: #262626; }
+.ps-table input.expr { background: var(--expr); }
+.ps-table input.keyed { background: var(--keyed); }
+.ps-table input.locked, .ps-table input:disabled { opacity: .7; }
+.ps-chk { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+
+/* light linker */
+.ll-table { border-collapse: collapse; margin: 4px; font-size: 11.5px; }
+.ll-table th, .ll-table td { border: 1px solid #262626; padding: 2px 6px; white-space: nowrap; }
+.ll-table td { text-align: center; }
+.ll-table tbody th { text-align: left; font-weight: 500; background: #303030; }
+.ll-table tbody th .sp-ico { vertical-align: -3px; margin-right: 4px; }
+.ll-table thead th { background: #3c3c3c; font-weight: 600; vertical-align: bottom; }
+.ll-obj { height: 90px; width: 26px; padding: 4px 2px !important; }
+.ll-obj span { display: inline-block; writing-mode: vertical-rl; transform: rotate(180deg); max-height: 86px; overflow: hidden; text-overflow: ellipsis; }
+.ll-table td.ll-btns { text-align: left; }
+.ll-btns button { font-size: 10.5px; padding: 0 6px; margin-right: 3px; }

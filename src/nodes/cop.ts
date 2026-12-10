@@ -1,70 +1,38 @@
 // COP pack (/img, Copernicus-style). Images are linear, premultiplied RGBA floats; row 0 is the top row.
-import { noise3, rand } from '../core/expr.ts';
-import { defineNode, evalRamp, P, type NodeDef, type ParmDef } from '../core/scene.ts';
+// Per-pixel nodes go through pixel() (src/cop/pixel.ts): a fused WebGL2 shader in the browser, a JS loop as fallback.
+import { noise3 } from '../core/expr.ts';
+import { defineNode, evalRamp, P, type NodeDef, type ParmDef, type Ramp } from '../core/scene.ts';
 import { registerIcon } from '../ui/icons.ts';
+import { decodeFloatURL } from '../cop/decode.ts';
+import { gammaPos, hsv2rgb, lutAt, rgb2hsv, worley } from '../cop/fn.ts';
+import { blurImage, clamp, frac, isImage, newImage, resample, sampler, WRAP_LABELS, WRAPS, type Image } from '../cop/image.ts';
+import { pixel, type PixelOp } from '../cop/pixel.ts';
 
-export type Image = { width: number; height: number; data: Float32Array };
-
-export const newImage = (width: number, height: number): Image => ({ width, height, data: new Float32Array(width * height * 4) });
-
-const clamp = (v: number, a: number, b: number) => (v < a ? a : v > b ? b : v);
-const frac = (v: number) => v - Math.floor(v);
-
-/** Bilinear sample at pixel coords (pixel centers on integers) into out[o..o+3]. Outside: clamp to edge, or transparent with `zero`. */
-export function sample(img: Image, x: number, y: number, out: Float32Array, o: number, zero = false): void {
-  const { width: w, height: h, data } = img;
-  const x0 = Math.floor(x), y0 = Math.floor(y), fx = x - x0, fy = y - y0;
-  out[o] = out[o + 1] = out[o + 2] = out[o + 3] = 0;
-  for (let j = 0; j < 2; j++)
-    for (let i = 0; i < 2; i++) {
-      const wt = (i ? fx : 1 - fx) * (j ? fy : 1 - fy);
-      if (!wt) continue;
-      let px = x0 + i, py = y0 + j;
-      if (px < 0 || py < 0 || px >= w || py >= h) {
-        if (zero) continue;
-        px = clamp(px, 0, w - 1);
-        py = clamp(py, 0, h - 1);
-      }
-      const k = (py * w + px) * 4;
-      for (let c = 0; c < 4; c++) out[o + c] += data[k + c] * wt;
-    }
-}
-
-/** Bilinear resize (returns `img` itself when the size already matches). */
-export function resample(img: Image, w: number, h: number): Image {
-  if (img.width === w && img.height === h) return img;
-  // shortcut: plain bilinear, aliases when shrinking a lot; add a box prefilter if that matters
-  const out = newImage(w, h), sx = img.width / w, sy = img.height / h;
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) sample(img, (x + 0.5) * sx - 0.5, (y + 0.5) * sy - 0.5, out.data, (y * w + x) * 4);
-  return out;
-}
-
-const isImage = (v: unknown): v is Image => !!v && (v as Image).data instanceof Float32Array;
+export { newImage, resample, sample, type Image } from '../cop/image.ts';
 
 // ------------------------------------------------------------------------------- helpers
 
-const RES = P.vec2('res', 'Resolution', [512, 512], { step: 1, help: 'Output size in pixels' });
-const resOf = (p: Record<string, any>): [number, number] => [clamp(Math.round(p.res[0]) || 1, 1, 8192), clamp(Math.round(p.res[1]) || 1, 1, 8192)];
+export const RES = P.vec2('res', 'Resolution', [512, 512], { step: 1, help: 'Output size in pixels' });
+export const resOf = (p: Record<string, any>): [number, number] => [clamp(Math.round(p.res[0]) || 1, 1, 8192), clamp(Math.round(p.res[1]) || 1, 1, 8192)];
+/** A generator: a per-pixel op with no inputs at the Resolution parm's size. */
+export const gen = (p: Record<string, any>, op: PixelOp): Image => pixel([], op, ...resOf(p));
 
-/** Fills a new image by calling f(u, v, out, o, w, h) per pixel; u,v in 0..1 with v pointing up. */
-function generate(p: Record<string, any>, f: (u: number, v: number, out: Float32Array, o: number, w: number, h: number) => void): Image {
-  const [w, h] = resOf(p);
-  const img = newImage(w, h);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) f((x + 0.5) / w, 1 - (y + 0.5) / h, img.data, (y * w + x) * 4, w, h);
-  return img;
-}
-
-/** Per-pixel filter: f(src, k, dst) reads src[k..k+3] and writes dst[k..k+3]. */
-function mapPixels(src: Image, f: (s: Float32Array, k: number, d: Float32Array) => void): Image {
-  const out = newImage(src.width, src.height);
-  for (let k = 0; k < src.data.length; k += 4) f(src.data, k, out.data);
-  return out;
-}
-
-function cop(d: Omit<NodeDef, 'context'>): void {
+export function cop(d: Omit<NodeDef, 'context'>): void {
   defineNode({ icon: 'cop', ...d, context: 'cop' });
 }
-const one = (label = 'Image'): Pick<NodeDef, 'inputs' | 'minInputs' | 'inputLabels'> => ({ inputs: 1, minInputs: 1, inputLabels: [label] });
+export const one = (label = 'Image'): Pick<NodeDef, 'inputs' | 'minInputs' | 'inputLabels'> => ({ inputs: 1, minInputs: 1, inputLabels: [label] });
+export const AB = { inputs: 2, minInputs: 1, inputLabels: ['Foreground (A)', 'Background (B)'] };
+const rad = (deg: number) => (deg * Math.PI) / 180;
+
+/** Ramp sampled into an (n+1)×1 RGBA lookup table (float ramps fill RGB with the value). */
+export function rampLut(r: Ramp, n = 1024): Float32Array {
+  const lut = new Float32Array((n + 1) * 4);
+  for (let i = 0; i <= n; i++) {
+    const v = evalRamp(r, i / n), c = typeof v === 'number' ? [v, v, v] : v;
+    lut.set([c[0] ?? 0, c[1] ?? 0, c[2] ?? 0, 1], i * 4);
+  }
+  return lut;
+}
 
 registerIcon('ramp', '<rect x="4" y="6" width="16" height="12"/><path d="M8 6v12M12 6v12M16 6v12" stroke-opacity=".5"/>', '#ff8fd0');
 registerIcon('noise', '<rect x="4" y="4" width="16" height="16"/><path d="M7 9h2M13 7h3M8 14h4M15 13h2M10 17h4"/>', '#ff8fd0');
@@ -80,7 +48,10 @@ cop({
   help: 'Fills an image of the given resolution with one color. The color is premultiplied by Alpha, so a half-transparent red is (0.5, 0, 0, 0.5).',
   cook(_, p) {
     const [r, g, b] = p.color, a = p.alpha;
-    return generate(p, (_u, _v, d, o) => { d[o] = r * a; d[o + 1] = g * a; d[o + 2] = b * a; d[o + 3] = a; });
+    return gen(p, {
+      glsl: 'return vec4(color * alpha, alpha);', u: { color: p.color, alpha: a },
+      cpu: () => (d, k) => { d[k] = r * a; d[k + 1] = g * a; d[k + 2] = b * a; d[k + 3] = a; },
+    });
   },
 });
 
@@ -95,56 +66,66 @@ cop({
   ],
   help: 'A color gradient from the Ramp parameter, either linear (along Angle, left to right by default) or radial (distance from Center divided by Radius, in image-height units).',
   cook(_, p) {
-    const N = 1024, lut = Array.from({ length: N + 1 }, (_, i) => { const v = evalRamp(p.ramp, i / N); return typeof v === 'number' ? [v, v, v] : v; });
-    const ca = Math.cos((p.angle * Math.PI) / 180), sa = Math.sin((p.angle * Math.PI) / 180);
-    return generate(p, (u, v, d, o, w, h) => {
-      const t = p.type === 'radial' ? Math.hypot((u - p.center[0]) * (w / h), v - p.center[1]) / (p.radius || 1e-6) : (u - 0.5) * ca + (v - 0.5) * sa + 0.5;
-      const c = lut[Math.round(clamp(t, 0, 1) * N)];
-      d[o] = c[0]; d[o + 1] = c[1]; d[o + 2] = c[2]; d[o + 3] = 1;
+    const lut = rampLut(p.ramp), radial = p.type === 'radial', [w, h] = resOf(p), [cx, cy] = p.center, r = p.radius || 1e-6;
+    const ca = Math.cos(rad(p.angle)), sa = Math.sin(rad(p.angle));
+    return gen(p, {
+      glsl: radial ? 'return lutAt(lut0, length(vec2((uv.x - center.x) * res.x / res.y, uv.y - center.y)) / radius);' : 'return lutAt(lut0, dot(uv - 0.5, dir) + 0.5);',
+      u: radial ? { center: p.center, radius: r } : { dir: [ca, sa] }, luts: [lut],
+      cpu: () => (d, k, u, v) => {
+        const t = radial ? Math.hypot((u - cx) * (w / h), v - cy) / r : (u - 0.5) * ca + (v - 0.5) * sa + 0.5;
+        for (let c = 0; c < 4; c++) d[k + c] = lutAt(lut, t, c);
+      },
     });
   },
 });
-
-/** Worley F1 distance (2D cells; feature points wobble with z for animation). */
-function worley(x: number, y: number, z: number, seed: number): number {
-  const cx = Math.floor(x), cy = Math.floor(y);
-  let best = 9;
-  for (let j = -1; j <= 1; j++)
-    for (let i = -1; i <= 1; i++) {
-      const gx = cx + i, gy = cy + j, h = gx * 157.31 + gy * 311.7 + seed * 71.3;
-      const fx = gx + 0.5 + 0.45 * Math.sin(z + 6.2832 * rand(h)), fy = gy + 0.5 + 0.45 * Math.sin(z + 6.2832 * rand(h + 19.19));
-      best = Math.min(best, Math.hypot(x - fx, y - fy));
-    }
-  return best;
-}
 
 cop({
   type: 'noise', label: 'Noise', category: 'Generators', inputs: 0, icon: 'noise',
   parms: [
     RES, P.menu('type', 'Noise Type', ['perlin', 'fbm', 'worley'], { menuLabels: ['Perlin', 'Fractal (fBm)', 'Worley (cellular)'] }),
+    P.menu('dim', 'Dimension', ['3d', '2d'], { menuLabels: ['3D Slice', '2D'], help: '3D Slice cuts 3D noise at Z (Offset Z, plus time when animated); 2D is a fixed pattern per seed' }),
     P.float('freq', 'Frequency', 6, { help: 'Features across the image height' }),
-    P.vec3('offset', 'Offset', [0, 0, 0], { help: 'Z moves through the noise; set it to $T to animate' }),
-    P.int('octaves', 'Octaves', 4, { hideWhen: (p) => p.type !== 'fbm' }),
+    P.vec3('offset', 'Offset', [0, 0, 0], { help: 'X and Y pan the pattern; Z picks the 3D slice' }),
+    P.int('octaves', 'Octaves', 4, { hideWhen: (p) => p.type !== 'fbm', min: 1, max: 12 }),
     P.float('roughness', 'Roughness', 0.5, { hideWhen: (p) => p.type !== 'fbm' }),
     P.float('amp', 'Amplitude', 1), P.int('seed', 'Seed', 0),
+    P.toggle('animate', 'Animate', false, { hideWhen: (p) => p.dim === '2d', help: 'Moves the slice through the noise over time' }),
+    P.float('speed', 'Speed', 1, { hideWhen: (p) => p.dim === '2d' || !p.animate, help: 'Slice units per second' }),
   ],
-  help: 'Grey noise pattern: Perlin, fractal Perlin (fBm) or cellular Worley distance. Perlin and fBm are centered on 0.5. Animate it by putting an expression such as $T in the Z offset.',
-  cook(_, p) {
-    const [ox, oy, oz] = p.offset, z0 = oz + p.seed * 17.17;
-    return generate(p, (u, v, d, o, w, h) => {
-      const x = u * p.freq * (w / h) + ox, y = v * p.freq + oy;
-      let n: number;
-      if (p.type === 'worley') n = worley(x, y, oz, p.seed) * p.amp;
-      else {
-        let sum = 0, a = 1, f = 1;
-        for (let k = 0; k < (p.type === 'fbm' ? Math.max(1, p.octaves) : 1); k++, a *= p.roughness, f *= 2) sum += a * noise3(x * f, y * f, z0 + k * 3.7);
-        n = 0.5 + 0.5 * sum * p.amp;
-      }
-      d[o] = d[o + 1] = d[o + 2] = n; d[o + 3] = 1;
+  timeDependent: (p) => p.animate && p.dim !== '2d',
+  help: 'Grey noise pattern: Perlin, fractal Perlin (fBm) or cellular Worley distance. Perlin and fBm are centered on 0.5. In 3D Slice mode the image is a slice of 3D noise at Offset Z; Animate moves the slice with time (Speed units per second), so the pattern evolves rather than slides. Seed picks another pattern.',
+  cook(_, p, ctx) {
+    const [ox, oy] = p.offset, [w, h] = resOf(p), seed = p.seed;
+    const zs = p.dim === '2d' ? 0 : p.offset[2] + (p.animate ? ctx.time * p.speed : 0), z = zs + seed * 17.17;
+    const oct = p.type === 'fbm' ? clamp(p.octaves, 1, 16) : 1, rough = p.roughness, amp = p.amp, freq = p.freq;
+    const pos = 'vec2 q = vec2(uv.x * freq * res.x / res.y + off.x, uv.y * freq + off.y);\n';
+    if (p.type === 'worley')
+      return gen(p, {
+        glsl: pos + 'float n = worley(q, zs, int(seed)) * amp;\nreturn vec4(n, n, n, 1.0);', u: { freq, off: [ox, oy], zs, seed, amp },
+        cpu: () => (d, k, u, v) => { d[k] = d[k + 1] = d[k + 2] = worley(u * freq * (w / h) + ox, v * freq + oy, zs, seed) * amp; d[k + 3] = 1; },
+      });
+    return gen(p, {
+      glsl: pos + `float s = 0.0, a = 1.0, f = 1.0;
+for (int k = 0; k < int(oct); k++) { s += a * noise3(vec3(q * f, z + float(k) * 3.7)); a *= rough; f *= 2.0; }
+float n = 0.5 + 0.5 * s * amp;
+return vec4(n, n, n, 1.0);`,
+      u: { freq, off: [ox, oy], z, oct, rough, amp },
+      cpu: () => (d, k, u, v) => {
+        const x = u * freq * (w / h) + ox, y = v * freq + oy;
+        let s = 0;
+        for (let i = 0, a = 1, f = 1; i < oct; i++, a *= rough, f *= 2) s += a * noise3(x * f, y * f, z + i * 3.7);
+        d[k] = d[k + 1] = d[k + 2] = 0.5 + 0.5 * s * amp;
+        d[k + 3] = 1;
+      },
     });
   },
 });
 
+const SHAPE_GLSL: Record<string, string> = {
+  rectangle: 'max(abs(r.x) - hs.x, abs(r.y) - hs.y)',
+  circle: '(length(r / hs) - 1.0) * min(hs.x, hs.y)',
+  star: '(length(r / hs) - (inner + (1.0 - inner) * abs(2.0 * fract(((r == vec2(0.0) ? 0.0 : atan(r.y / hs.y, r.x / hs.x)) - 1.5707963267948966) / 6.283185307179586 * pts) - 1.0))) * min(hs.x, hs.y)',
+};
 cop({
   type: 'shape', label: 'Shape', category: 'Generators', inputs: 0, icon: 'circle',
   parms: [
@@ -153,41 +134,61 @@ cop({
     P.int('points', 'Star Points', 5, { hideWhen: (p) => p.shape !== 'star' }), P.float('inner', 'Inner Radius', 0.45, { hideWhen: (p) => p.shape !== 'star' }),
     P.float('softness', 'Soft Edge', 0.01), P.color('color', 'Color', [1, 1, 1]),
   ],
-  help: 'Draws an anti-aliased circle (ellipse), rectangle or star with a soft edge on a transparent background. Center is in 0..1 image coordinates, Size in image-height units.',
+  help: 'Draws an anti-aliased circle (ellipse), rectangle or star with a soft edge on a transparent background. Center is in 0..1 image coordinates, Size in image-height units. For exact distance fields use SDF Shape.',
   cook(_, p) {
-    const [r, g, b] = p.color, hx = Math.max(1e-6, p.size[0] / 2), hy = Math.max(1e-6, p.size[1] / 2), m = Math.min(hx, hy);
-    const ca = Math.cos((p.rotate * Math.PI) / 180), sa = Math.sin((p.rotate * Math.PI) / 180), n = Math.max(2, p.points);
-    return generate(p, (u, v, d, o, w, h) => {
-      const X = (u - p.center[0]) * (w / h), Y = v - p.center[1];
-      const rx = ca * X + sa * Y, ry = -sa * X + ca * Y;
-      let dist: number;
-      if (p.shape === 'rectangle') dist = Math.max(Math.abs(rx) - hx, Math.abs(ry) - hy);
-      else if (p.shape === 'circle') dist = (Math.hypot(rx / hx, ry / hy) - 1) * m;
-      else {
-        const a = frac(((Math.atan2(ry / hy, rx / hx) - Math.PI / 2) / (2 * Math.PI)) * n);
-        dist = (Math.hypot(rx / hx, ry / hy) - (p.inner + (1 - p.inner) * Math.abs(2 * a - 1))) * m;
-      }
-      const cov = clamp(0.5 - dist / Math.max(p.softness, 1 / h), 0, 1);
-      d[o] = r * cov; d[o + 1] = g * cov; d[o + 2] = b * cov; d[o + 3] = cov;
+    const [r, g, b] = p.color, hx = Math.max(1e-6, p.size[0] / 2), hy = Math.max(1e-6, p.size[1] / 2), m = Math.min(hx, hy), [w, h] = resOf(p);
+    const ca = Math.cos(rad(p.rotate)), sa = Math.sin(rad(p.rotate)), n = Math.max(2, p.points), soft = Math.max(p.softness, 1 / h), [cx, cy] = p.center;
+    return gen(p, {
+      glsl: `vec2 X = vec2((uv.x - center.x) * res.x / res.y, uv.y - center.y), r = vec2(cs.x * X.x + cs.y * X.y, -cs.y * X.x + cs.x * X.y);
+float cov = clamp(0.5 - ${SHAPE_GLSL[p.shape] ?? SHAPE_GLSL.circle} / soft, 0.0, 1.0);
+return vec4(color * cov, cov);`,
+      u: { center: p.center, cs: [ca, sa], hs: [hx, hy], inner: p.inner, pts: n, soft, color: p.color },
+      cpu: () => (d, k, u, v) => {
+        const X = (u - cx) * (w / h), Y = v - cy, rx = ca * X + sa * Y, ry = -sa * X + ca * Y;
+        let dist: number;
+        if (p.shape === 'rectangle') dist = Math.max(Math.abs(rx) - hx, Math.abs(ry) - hy);
+        else if (p.shape === 'star') {
+          const a = frac(((Math.atan2(ry / hy, rx / hx) - Math.PI / 2) / (2 * Math.PI)) * n);
+          dist = (Math.hypot(rx / hx, ry / hy) - (p.inner + (1 - p.inner) * Math.abs(2 * a - 1))) * m;
+        } else dist = (Math.hypot(rx / hx, ry / hy) - 1) * m;
+        const cov = clamp(0.5 - dist / soft, 0, 1);
+        d[k] = r * cov; d[k + 1] = g * cov; d[k + 2] = b * cov; d[k + 3] = cov;
+      },
     });
   },
 });
 
-/** File COP decoding is supplied by the browser UI (compview.ts); under Node there is none. */
-export const imageHooks: { decode: ((dataUrl: string) => Promise<Image>) | null; onLoad: (() => void) | null } = { decode: null, onLoad: null };
+/** Browser-side services, set by src/ui/ext/cop.ts (node packs stay DOM-free). EXR/HDR decode without them. */
+export const imageHooks: {
+  /** PNG / JPEG / WebP data URL -> linear premultiplied image. */
+  decode: ((dataUrl: string) => Promise<Image>) | null;
+  onLoad: (() => void) | null;
+  /** Downloads an image as an 8-bit sRGB PNG (File Output). */
+  savePNG: ((name: string, img: Image) => Promise<void>) | null;
+  /** Shows the Composite desktop once an example scene has loaded. */
+  showComposite: (() => void) | null;
+} = { decode: null, onLoad: null, savePNG: null, showComposite: null };
 const decoded = new Map<string, Image | Error | 'pending'>();
 const PENDING = newImage(1, 1);
 
 cop({
   type: 'file', label: 'File', category: 'Generators', inputs: 0, icon: 'file', noCache: true,
-  parms: [P.file('file', 'Image File', '', { help: 'PNG/JPEG/WebP loaded with the Load button (stored in the scene)' })],
-  help: 'Loads an image embedded in the scene (Load button). It is decoded in the browser and converted from sRGB to linear premultiplied color; until decoding finishes the node outputs a 1x1 transparent image.',
+  parms: [P.file('file', 'Image File', '', { help: 'PNG / JPEG / WebP / OpenEXR / Radiance HDR loaded with the Load button (stored in the scene)' })],
+  help: 'Loads an image embedded in the scene (Load button). PNG, JPEG and WebP are decoded by the browser and converted from sRGB to linear premultiplied color; until decoding finishes the node outputs a 1x1 transparent image. OpenEXR and Radiance .hdr files are linear floats and decode right away; EXR alpha is taken as premultiplied.',
   cook(_, p, ctx) {
     if (!p.file) throw new Error('No image loaded: use the Load button');
-    const hit = decoded.get(p.file);
+    let hit = decoded.get(p.file);
+    if (!hit) {
+      try {
+        const img = decodeFloatURL(p.file);
+        if (img) decoded.set(p.file, (hit = img));
+      } catch (e) {
+        decoded.set(p.file, (hit = new Error(`Could not decode image: ${(e as Error).message}`)));
+      }
+    }
     if (hit instanceof Error) throw hit;
     if (hit && hit !== 'pending') return hit;
-    if (!imageHooks.decode) throw new Error('Image decoding needs the browser');
+    if (!imageHooks.decode) throw new Error('PNG / JPEG decoding needs the browser');
     if (!hit) {
       decoded.set(p.file, 'pending');
       imageHooks.decode(p.file)
@@ -201,126 +202,109 @@ cop({
 
 // ------------------------------------------------------------------------------- filters
 
-function gaussian1D(src: Float32Array, w: number, h: number, k: Float32Array, horiz: boolean): Float32Array {
-  const out = new Float32Array(src.length), r = (k.length - 1) / 2;
-  for (let y = 0; y < h; y++)
-    for (let x = 0; x < w; x++) {
-      let a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-      for (let i = -r; i <= r; i++) {
-        const s = (horiz ? y * w + clamp(x + i, 0, w - 1) : clamp(y + i, 0, h - 1) * w + x) * 4, wt = k[i + r];
-        a0 += src[s] * wt; a1 += src[s + 1] * wt; a2 += src[s + 2] * wt; a3 += src[s + 3] * wt;
-      }
-      const o = (y * w + x) * 4;
-      out[o] = a0; out[o + 1] = a1; out[o + 2] = a2; out[o + 3] = a3;
-    }
-  return out;
-}
-
 cop({
   type: 'blur', label: 'Blur', category: 'Filters', icon: 'blur', ...one(),
-  parms: [P.float('size', 'Size', 4, { help: 'Blur radius in pixels (3 sigma)' }), P.toggle('horizontal', 'Horizontal', true), P.toggle('vertical', 'Vertical', true)],
-  help: 'Gaussian blur, run as two separable passes. Size is the kernel radius in pixels (sigma = Size / 3); pixels past the edge repeat the border.',
-  cook([src], p) {
-    const r = Math.ceil(p.size);
-    if (r < 1) return src;
-    // shortcut: direct convolution, O(radius) per pixel; switch to repeated box blurs if large radii get slow
-    const sigma = p.size / 3, k = new Float32Array(2 * r + 1);
-    let sum = 0;
-    for (let i = -r; i <= r; i++) sum += k[i + r] = Math.exp((-i * i) / (2 * sigma * sigma));
-    k.forEach((v, i) => (k[i] = v / sum));
-    let d = src.data;
-    if (p.horizontal) d = gaussian1D(d, src.width, src.height, k, true);
-    if (p.vertical) d = gaussian1D(d, src.width, src.height, k, false);
-    return { width: src.width, height: src.height, data: d === src.data ? d.slice() : d };
-  },
+  parms: [
+    P.menu('type', 'Filter', ['gaussian', 'box'], { menuLabels: ['Gaussian', 'Box'] }),
+    P.float('size', 'Size', 4, { help: 'Blur radius in pixels (Gaussian: 3 sigma)' }), P.toggle('horizontal', 'Horizontal', true), P.toggle('vertical', 'Vertical', true),
+  ],
+  help: 'Gaussian or box blur, run as two separable passes. Size is the kernel radius in pixels (Gaussian sigma = Size / 3); pixels past the edge repeat the border. Both filters keep the total energy of the image.',
+  cook: ([src], p) => blurImage(src, p.size, p.type, p.horizontal, p.vertical),
 });
 
 cop({
   type: 'transform', label: 'Transform', category: 'Transform', icon: 'xform', ...one(),
-  parms: [P.vec2('t', 'Translate', [0, 0], { help: 'Pixels, +Y up' }), P.float('r', 'Rotate', 0, { help: 'Degrees, counter-clockwise' }), P.vec2('s', 'Scale', [1, 1]), P.vec2('pivot', 'Pivot', [0, 0], { help: 'Pixels from the image center' })],
-  help: 'Moves, rotates and scales the image around the pivot (image center by default) with bilinear sampling. Areas uncovered by the transform become transparent.',
+  parms: [
+    P.vec2('t', 'Translate', [0, 0], { help: 'Pixels, +Y up' }), P.float('r', 'Rotate', 0, { help: 'Degrees, counter-clockwise' }), P.vec2('s', 'Scale', [1, 1]),
+    P.vec2('pivot', 'Pivot', [0, 0], { help: 'Pixels from the image center' }),
+    P.menu('wrap', 'Outside', WRAPS, { menuLabels: WRAP_LABELS, help: 'What fills areas outside the source image' }),
+  ],
+  help: 'Moves, rotates and scales the image around the pivot (image center by default) with bilinear filtering. Areas outside the source become transparent, or repeat the edge, tile, or mirror-tile the image (Outside).',
   cook([src], p) {
-    const { width: w, height: h } = src, out = newImage(w, h);
+    const { width: w, height: h } = src, out = newImage(w, h), at = sampler(src, p.wrap);
     const cx = w / 2 + p.pivot[0], cy = h / 2 - p.pivot[1];
-    const c = Math.cos((p.r * Math.PI) / 180), s = Math.sin((p.r * Math.PI) / 180), sx = p.s[0] || 1e-9, sy = p.s[1] || 1e-9;
+    const c = Math.cos(rad(p.r)), s = Math.sin(rad(p.r)), sx = p.s[0] || 1e-9, sy = p.s[1] || 1e-9;
     for (let y = 0; y < h; y++)
       for (let x = 0; x < w; x++) {
         const X = x + 0.5 - cx - p.t[0], Y = cy - (y + 0.5) - p.t[1]; // inverse map in y-up pixel space
         const u = (c * X + s * Y) / sx, v = (-s * X + c * Y) / sy;
-        sample(src, u + cx - 0.5, cy - v - 0.5, out.data, (y * w + x) * 4, true);
+        at(u + cx - 0.5, cy - v - 0.5, out.data, (y * w + x) * 4);
       }
     return out;
   },
 });
 
 const BLEND = ['over', 'add', 'multiply', 'screen', 'difference', 'max', 'min'];
-const blendFns: Record<string, (a: number, b: number, aa: number) => number> = {
-  over: (a, b, aa) => a + b * (1 - aa), add: (a, b) => a + b, multiply: (a, b) => a * b, screen: (a, b) => a + b - a * b,
-  difference: (a, b) => Math.abs(a - b), max: (a, b) => Math.max(a, b), min: (a, b) => Math.min(a, b),
+// [GLSL on vec3 or float a, b (aa = A.a), JS per channel]
+const blendFns: Record<string, [string, (a: number, b: number, aa: number) => number]> = {
+  over: ['a + b * (1.0 - aa)', (a, b, aa) => a + b * (1 - aa)], add: ['a + b', (a, b) => a + b], multiply: ['a * b', (a, b) => a * b],
+  screen: ['a + b - a * b', (a, b) => a + b - a * b], difference: ['abs(a - b)', (a, b) => Math.abs(a - b)], max: ['max(a, b)', (a, b) => Math.max(a, b)], min: ['min(a, b)', (a, b) => Math.min(a, b)],
 };
 
 /** Blends A (foreground) with B (background, resized to A); `mix` fades from B to the result. */
 export function blend(A: Image, B: Image | null, op: string, mix: number): Image {
   if (!B) return A;
-  const b = resample(B, A.width, A.height).data, f = blendFns[op] ?? blendFns.over;
-  const alphaOp = op === 'multiply' || op === 'min' ? f : blendFns.screen; // screen(a, b) is the over-alpha
-  return mapPixels(A, (a, k, d) => {
-    const aa = a[k + 3];
-    for (let c = 0; c < 3; c++) d[k + c] = b[k + c] + (f(a[k + c], b[k + c], aa) - b[k + c]) * mix;
-    d[k + 3] = b[k + 3] + (alphaOp(aa, b[k + 3], aa) - b[k + 3]) * mix;
-  });
+  const [g, f] = blendFns[op] ?? blendFns.over, [ga, fa] = op === 'multiply' || op === 'min' ? [g, f] : blendFns.screen; // screen(a, b) is the over-alpha
+  return pixel([A, B], {
+    glsl: `float aa = A.a; vec3 c; float o;
+{ vec3 a = A.rgb, b = B.rgb; c = b + (${g} - b) * amt; }
+{ float a = A.a, b = B.a; o = b + (${ga} - b) * amt; }
+return vec4(c, o);`,
+    u: { amt: mix },
+    cpu: ([a, b]) => (d, k) => {
+      const aa = a![k + 3];
+      for (let c = 0; c < 3; c++) d[k + c] = b![k + c] + (f(a![k + c], b![k + c], aa) - b![k + c]) * mix;
+      d[k + 3] = b![k + 3] + (fa(aa, b![k + 3], aa) - b![k + 3]) * mix;
+    },
+  }, A.width, A.height);
 }
 
-const AB = { inputs: 2, minInputs: 1, inputLabels: ['Foreground (A)', 'Background (B)'] };
 cop({
   type: 'over', label: 'Over', category: 'Composite', icon: 'merge', ...AB,
   parms: [P.float('mix', 'Mix', 1, { min: 0, max: 1 })],
-  help: 'Composites the first input (A) over the second (B) using premultiplied alpha: A + B * (1 - A.alpha). B is resized to the resolution of A.',
+  help: 'Composites the first input (A) over the second (B) using premultiplied alpha: A + B * (1 - A.alpha). B is resized to the resolution of A. See also Under, Inside, Outside and Blend.',
   cook: ([a, b], p) => blend(a, b, 'over', p.mix),
 });
 
 cop({
   type: 'composite', label: 'Composite', category: 'Composite', icon: 'merge', ...AB,
   parms: [P.menu('op', 'Operation', BLEND, { menuLabels: ['A Over B', 'Add', 'Multiply', 'Screen', 'Difference', 'Maximum', 'Minimum'] }), P.float('mix', 'Mix', 1, { min: 0, max: 1 })],
-  help: 'Combines A (first input) with B (second input) per channel: over, add, multiply, screen, difference, max or min. Mix fades between B and the result. B is resized to the resolution of A.',
+  help: 'Combines A (first input) with B (second input) per channel on premultiplied values: over, add, multiply, screen, difference, max or min. Mix fades between B and the result. B is resized to the resolution of A. Blend has more modes with alpha-correct compositing.',
   cook: ([a, b], p) => blend(a, b, p.op, p.mix),
 });
-
-function rgb2hsv(r: number, g: number, b: number): number[] {
-  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn;
-  const h = d <= 0 ? 0 : mx === r ? frac((g - b) / d / 6) : mx === g ? ((b - r) / d + 2) / 6 : ((r - g) / d + 4) / 6;
-  return [h, mx > 0 ? d / mx : 0, mx];
-}
-function hsv2rgb(h: number, s: number, v: number): number[] {
-  const f = (n: number) => { const k = (n + h * 6) % 6; return v - v * s * Math.max(0, Math.min(k, 4 - k, 1)); };
-  return [f(5), f(3), f(1)];
-}
 
 const LV = 'Levels';
 cop({
   type: 'colorcorrect', label: 'Color Correct', category: 'Color', icon: 'color', ...one(),
   parms: [
     P.float('hue', 'Hue Shift', 0, { help: 'Degrees' }), P.float('sat', 'Saturation', 1), P.float('val', 'Value', 1),
+    P.color('lift', 'Lift', [0, 0, 0], { help: 'Raises the blacks: lift + v * (1 - lift)' }),
     P.color('gain', 'Gain', [1, 1, 1]), P.float('gamma', 'Gamma', 1), P.float('contrast', 'Contrast', 1), P.float('pivot', 'Contrast Pivot', 0.18),
     P.float('inblack', 'In Black', 0, { folder: LV }), P.float('inwhite', 'In White', 1, { folder: LV }),
     P.float('outblack', 'Out Black', 0, { folder: LV }), P.float('outwhite', 'Out White', 1, { folder: LV }),
   ],
-  help: 'Adjusts un-premultiplied color in this order: input levels, gain, contrast around the pivot, gamma, HSV (hue shift, saturation, value), output levels. Alpha is kept.',
+  help: 'Adjusts un-premultiplied color in this order: input levels, lift, gain, contrast around the pivot, gamma, HSV (hue shift, saturation, value), output levels. Alpha is kept.',
   cook([src], p) {
-    const ig = 1 / (p.gamma || 1e-6), iw = p.inwhite - p.inblack || 1e-6;
-    return mapPixels(src, (s, k, d) => {
-      const a = s[k + 3], inv = a > 0 ? 1 / a : 1;
-      let c = [0, 1, 2].map((i) => {
-        let v = ((s[k + i] * inv - p.inblack) / iw) * p.gain[i];
-        v = (v - p.pivot) * p.contrast + p.pivot;
-        return v > 0 ? v ** ig : v;
-      });
-      if (p.hue || p.sat !== 1 || p.val !== 1) {
-        const [h, sa, v] = rgb2hsv(c[0], c[1], c[2]);
-        c = hsv2rgb(frac(h + p.hue / 360), Math.max(0, sa * p.sat), v * p.val);
-      }
-      for (let i = 0; i < 3; i++) d[k + i] = (p.outblack + c[i] * (p.outwhite - p.outblack)) * (a > 0 ? a : 1);
-      d[k + 3] = a;
+    const ig = 1 / (p.gamma || 1e-6), iw = p.inwhite - p.inblack || 1e-6, hsvOn = !!(p.hue || p.sat !== 1 || p.val !== 1);
+    const { inblack, lift, gain, pivot, contrast, outblack, outwhite } = p;
+    return pixel([src], {
+      glsl: `float a = A.a, inv = a > 0.0 ? 1.0 / a : 1.0;
+vec3 c = (lift + (A.rgb * inv - inblack) / iw * (1.0 - lift)) * gain;
+c = gammaPos((c - pivot) * contrast + pivot, ig);
+if (hsvOn > 0.5) { vec3 h = rgb2hsv(c); c = hsv2rgb(vec3(fract(h.x + hue / 360.0), max(0.0, h.y * sat), h.z * val)); }
+return vec4((outblack + c * (outwhite - outblack)) * (a > 0.0 ? a : 1.0), a);`,
+      u: { inblack, iw, lift, gain, pivot, contrast, ig, hsvOn: +hsvOn, hue: p.hue, sat: p.sat, val: p.val, outblack, outwhite },
+      cpu: ([s]) => (d, k) => {
+        const a = s![k + 3], inv = a > 0 ? 1 / a : 1;
+        let c = [0, 0, 0];
+        for (let i = 0; i < 3; i++) c[i] = gammaPos(((lift[i] + ((s![k + i] * inv - inblack) / iw) * (1 - lift[i])) * gain[i] - pivot) * contrast + pivot, ig);
+        if (hsvOn) {
+          const [h, sa, v] = rgb2hsv(c[0], c[1], c[2]);
+          c = hsv2rgb(frac(h + p.hue / 360), Math.max(0, sa * p.sat), v * p.val);
+        }
+        for (let i = 0; i < 3; i++) d[k + i] = (outblack + c[i] * (outwhite - outblack)) * (a > 0 ? a : 1);
+        d[k + 3] = a;
+      },
     });
   },
 });
@@ -329,16 +313,22 @@ cop({
   type: 'mono', label: 'Monochrome', category: 'Color', ...one(),
   parms: [],
   help: 'Converts to grey using Rec.709 luminance weights (0.2126 R + 0.7152 G + 0.0722 B). Alpha is kept.',
-  cook: ([src]) => mapPixels(src, (s, k, d) => { d[k] = d[k + 1] = d[k + 2] = 0.2126 * s[k] + 0.7152 * s[k + 1] + 0.0722 * s[k + 2]; d[k + 3] = s[k + 3]; }),
+  cook: ([src]) => pixel([src], {
+    glsl: 'return vec4(vec3(lum(A.rgb)), A.a);',
+    cpu: ([s]) => (d, k) => { d[k] = d[k + 1] = d[k + 2] = 0.2126 * s![k] + 0.7152 * s![k + 1] + 0.0722 * s![k + 2]; d[k + 3] = s![k + 3]; },
+  }),
 });
 
 cop({
   type: 'invert', label: 'Invert', category: 'Color', icon: 'invert', ...one(),
   parms: [P.toggle('alpha', 'Invert Alpha', false)],
   help: 'Inverts color as alpha - rgb, which is 1 - rgb for opaque pixels and stays valid for premultiplied images. Optionally inverts alpha too.',
-  cook: ([src], p) => mapPixels(src, (s, k, d) => {
-    for (let c = 0; c < 3; c++) d[k + c] = s[k + 3] - s[k + c];
-    d[k + 3] = p.alpha ? 1 - s[k + 3] : s[k + 3];
+  cook: ([src], p) => pixel([src], {
+    glsl: 'return vec4(A.a - A.rgb, ia > 0.5 ? 1.0 - A.a : A.a);', u: { ia: +p.alpha },
+    cpu: ([s]) => (d, k) => {
+      for (let c = 0; c < 3; c++) d[k + c] = s![k + 3] - s![k + c];
+      d[k + 3] = p.alpha ? 1 - s![k + 3] : s![k + 3];
+    },
   }),
 });
 
@@ -350,15 +340,18 @@ cop({
   parms: [swz('red', 'Red From', 'r'), swz('green', 'Green From', 'g'), swz('blue', 'Blue From', 'b'), swz('alpha', 'Alpha From', 'a')],
   help: 'Rebuilds each output channel from any channel of the first or second input, or a constant 0 or 1 (swizzle). The second input is resized to the first.',
   cook([a, b], p, ctx) {
-    const B = b ? resample(b, a.width, a.height).data : null;
-    const pick = [p.red, p.green, p.blue, p.alpha].map((s: string) => SRC.indexOf(s));
-    if (!B && pick.some((i) => i >= 4 && i < 8)) ctx.warn('Second input is not connected; using 0');
-    return mapPixels(a, (s, k, d) => {
-      for (let c = 0; c < 4; c++) {
-        const i = pick[c];
-        d[k + c] = i < 4 ? s[k + i] : i < 8 ? (B ? B[k + i - 4] : 0) : i === 9 ? 1 : 0;
-      }
-    });
+    const pick = [p.red, p.green, p.blue, p.alpha].map((s: string) => Math.max(0, SRC.indexOf(s)));
+    if (!b && pick.some((i) => i >= 4 && i < 8)) ctx.warn('Second input is not connected; using 0');
+    return pixel([a, b], {
+      glsl: 'float s[10] = float[10](A.r, A.g, A.b, A.a, B.r, B.g, B.b, B.a, 0.0, 1.0);\nreturn vec4(s[int(pick.x)], s[int(pick.y)], s[int(pick.z)], s[int(pick.w)]);',
+      u: { pick },
+      cpu: ([s, t]) => (d, k) => {
+        for (let c = 0; c < 4; c++) {
+          const i = pick[c];
+          d[k + c] = i < 4 ? s![k + i] : i < 8 ? (t ? t[k + i - 4] : 0) : i === 9 ? 1 : 0;
+        }
+      },
+    }, a.width, a.height);
   },
 });
 
@@ -411,7 +404,7 @@ cop({
           vel[k + 1] = -(noise3(x + e, y, z) - noise3(x - e, y, z)) / (2 * e);
         }
       const cur = p.inject > 0 ? ctx.input(0, f) : null, inj = isImage(cur) ? resample(cur, w, h).data : src.data;
-      const prev = s.img, out = newImage(w, h);
+      const at = sampler(s.img), out = newImage(w, h);
       for (let y = 0; y < h; y++)
         for (let x = 0; x < w; x++) {
           const gx = (x / w) * G, gy = (y / h) * gh, i0 = Math.min(G - 1, Math.floor(gx)), j0 = Math.min(gh - 1, Math.floor(gy)), fx = gx - i0, fy = gy - j0;
@@ -420,7 +413,7 @@ cop({
             return (vel[k0] + (vel[k0 + 2] - vel[k0]) * fx) * (1 - fy) + (vel[k1] + (vel[k1 + 2] - vel[k1]) * fx) * fy;
           };
           const o = (y * w + x) * 4;
-          sample(prev, x - v(0) * p.speed, y - v(1) * p.speed, out.data, o);
+          at(x - v(0) * p.speed, y - v(1) * p.speed, out.data, o);
           for (let c = 0; c < 4; c++) out.data[o + c] = out.data[o + c] * (1 - p.dissipation) * (1 - p.inject) + inj[o + c] * p.inject;
         }
       s.img = out;

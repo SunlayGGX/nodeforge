@@ -1,29 +1,19 @@
-// Composite View: shows the display COP of /img (or of the current COP network).
+// Composite View: shows the display COP of /img (or of the current COP network) with zoom / pan, a float pixel
+// inspector, channel display, exposure and gamma, an A/B wipe against a stored image, and a histogram.
 import type { App } from '../../app.ts';
 import type { Node } from '../../core/scene.ts';
+import { isImage, lum } from '../../cop/image.ts';
+import { copSettings, gpuAvailable, PixelImage } from '../../cop/pixel.ts';
 import { imageHooks, type Image } from '../../nodes/cop.ts';
 import { download, drag, h } from '../dom.ts';
+import { SRGB_N, toSRGB } from '../ext/cop.ts';
 import { registerPane } from '../panes.ts';
 
-const N = 4096;
-const toLinear = Float32Array.from({ length: 256 }, (_, i) => { const s = i / 255; return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; });
-const toSRGB = Uint8ClampedArray.from({ length: N + 1 }, (_, i) => { const l = i / N; return Math.round(255 * (l <= 0.0031308 ? 12.92 * l : 1.055 * l ** (1 / 2.4) - 0.055)); });
-
-// File COP decoding: data URL -> linear, premultiplied float RGBA
-imageHooks.decode = async (url) => {
-  const bmp = await createImageBitmap(await (await fetch(url)).blob(), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
-  const g = new OffscreenCanvas(bmp.width, bmp.height).getContext('2d')!;
-  g.drawImage(bmp, 0, 0);
-  const src = g.getImageData(0, 0, bmp.width, bmp.height).data, data = new Float32Array(src.length);
-  for (let i = 0; i < src.length; i += 4) {
-    const a = src[i + 3] / 255;
-    data[i] = toLinear[src[i]] * a; data[i + 1] = toLinear[src[i + 1]] * a; data[i + 2] = toLinear[src[i + 2]] * a; data[i + 3] = a;
-  }
-  return { width: bmp.width, height: bmp.height, data };
-};
-
-const CHANNELS = ['RGB', 'R', 'G', 'B', 'A'];
+const CHANNELS = ['RGB', 'R', 'G', 'B', 'A', 'L'];
+const CHANNEL_LABELS = ['RGB', 'Red', 'Green', 'Blue', 'Alpha', 'Luminance'];
+const BINS = 128;
 const st = <E extends HTMLElement>(e: E, s: Partial<CSSStyleDeclaration>): E => (Object.assign(e.style, s), e);
+const fmt = (v: number) => (v !== 0 && (Math.abs(v) >= 1e4 || Math.abs(v) < 1e-3) ? v.toExponential(3) : v.toFixed(5)).padStart(10);
 
 class CompView {
   private app: App;
@@ -33,32 +23,52 @@ class CompView {
   private title = h('span', { className: 'ss-node' });
   private readout = st(h('span', { className: 'muted' }), { marginLeft: 'auto', font: '11px Consolas, ui-monospace, monospace', whiteSpace: 'pre' });
   private bmp = h('canvas');
+  private bmpB = h('canvas');
   private img: Image | null = null;
-  private built: [Image | null, number, string] = [null, 0, ''];
+  private imgB: Image | null = null;
+  private labelB = '';
+  private built: [Image | null, string][] = [[null, ''], [null, '']]; // [image, display settings] of bmp and bmpB
   private node: Node | null = null;
   private zoom = 1;
   private panX = 0;
   private panY = 0;
   private autoFit = true;
   private exposure = 0;
+  private gamma = 1;
   private chan = 'RGB';
+  private wipe = false;
+  private wipeAt = 0.5; // fraction of image A's width
+  private showHist = false;
+  private hist: { img: Image; chan: string; bins: Uint32Array[] } | null = null;
+  private stats = '';
+  private wipeBtn: HTMLButtonElement;
   private off: (() => void)[] = [];
   private ro = new ResizeObserver(() => this.draw());
 
   constructor(host: HTMLElement, app: App) {
     this.app = app;
     const btn = (label: string, title: string, fn: () => void) => { const b = h('button', { title }, label); b.addEventListener('click', fn); return b; };
-    const exp = st(h('input', { type: 'range', min: '-6', max: '6', step: '0.1', value: '0', title: 'Exposure (stops)', 'aria-label': 'Exposure' }), { width: '90px' });
-    const expLabel = st(h('span', { className: 'muted' }, '+0.0'), { width: '34px' });
-    exp.addEventListener('input', () => { this.exposure = +exp.value; expLabel.textContent = (this.exposure >= 0 ? '+' : '') + this.exposure.toFixed(1); this.update(); });
-    exp.addEventListener('dblclick', () => { exp.value = '0'; exp.dispatchEvent(new Event('input')); });
-    const sel = h('select', { 'aria-label': 'Channels', title: 'Channels to view' }, ...CHANNELS.map((c) => h('option', { value: c }, c)));
+    const slider = (label: string, min: number, max: number, def: number, show: (v: number) => string, set: (v: number) => void) => {
+      const r = st(h('input', { type: 'range', min: String(min), max: String(max), step: '0.05', value: String(def), title: `${label} (double-click resets)`, 'aria-label': label }), { width: '80px' });
+      const out = st(h('span', { className: 'muted' }, show(def)), { width: '34px' });
+      r.addEventListener('input', () => { set(+r.value); out.textContent = show(+r.value); this.update(); });
+      r.addEventListener('dblclick', () => { r.value = String(def); r.dispatchEvent(new Event('input')); });
+      return [h('span', { className: 'muted' }, label), r, out];
+    };
+    const sel = h('select', { 'aria-label': 'Channels', title: 'Channels to view' }, ...CHANNELS.map((c, i) => h('option', { value: c }, CHANNEL_LABELS[i])));
     sel.addEventListener('change', () => { this.chan = sel.value; this.update(); });
-    const bar = h('div', { className: 'ss-bar' }, this.title,
+    this.wipeBtn = btn('A|B', 'Wipe between this image (A, left) and the stored image (B, right); drag the line', () => { this.wipe = !!this.imgB && !this.wipe; this.update(); });
+    const histBtn = btn('Histogram', 'Show the histogram of the viewed channels (0..1)', () => { this.showHist = !this.showHist; histBtn.classList.toggle('active', this.showHist); this.draw(); });
+    const gpu = h('input', { type: 'checkbox', checked: copSettings.gpu, 'aria-label': 'GPU' });
+    gpu.addEventListener('change', () => this.setGpu(gpu.checked));
+    const gpuLabel = h('label', { title: gpuAvailable() ? 'Run per-pixel COPs as fused WebGL2 shaders' : 'WebGL2 float rendering is not available: COPs run on the CPU' }, gpu, ' GPU');
+    const bar = st(h('div', { className: 'ss-bar' }, this.title,
       btn('Fit', 'Fit image to view (H)', () => { this.autoFit = true; this.draw(); }),
       btn('1:1', 'One image pixel per screen pixel', () => this.oneToOne()),
-      h('span', { className: 'muted' }, 'Exposure'), exp, expLabel, sel,
-      btn('Save PNG', 'Save the viewed image (8-bit sRGB)', () => this.save()), this.readout);
+      ...slider('Exposure', -6, 6, 0, (v) => (v >= 0 ? '+' : '') + v.toFixed(1), (v) => (this.exposure = v)),
+      ...slider('Gamma', 0.2, 4, 1, (v) => v.toFixed(2), (v) => (this.gamma = v)), sel,
+      btn('Store B', 'Keep the current image as B for the A|B wipe', () => this.storeB()), this.wipeBtn, histBtn, gpuLabel,
+      btn('Save PNG', 'Save the viewed image (8-bit sRGB, as displayed)', () => this.save()), this.readout), { flexWrap: 'wrap' });
     this.view.append(this.canvas, this.msg);
     host.append(bar, this.view);
 
@@ -74,6 +84,9 @@ class CompView {
     this.view.addEventListener('pointerdown', (e) => {
       if (e.button > 1) return;
       e.preventDefault();
+      const r = this.view.getBoundingClientRect(), line = this.wipeLine();
+      if (line !== null && e.button === 0 && Math.abs(e.clientX - r.left - line) < 6)
+        return drag((m) => { this.wipeAt = (m.clientX - r.left - this.panX) / (this.zoom * this.img!.width); this.draw(); });
       const x0 = e.clientX, y0 = e.clientY, px = this.panX, py = this.panY;
       drag((m) => { this.panX = px + m.clientX - x0; this.panY = py + m.clientY - y0; this.autoFit = false; this.draw(); });
     });
@@ -102,40 +115,68 @@ class CompView {
     return net.displayNode();
   }
 
+  /** Switches the GPU path and recooks every COP (their cached results came from the other path). */
+  private setGpu(on: boolean): void {
+    copSettings.gpu = on;
+    for (const n of this.app.scene.walk()) if (n.context === 'cop') n.sig = undefined;
+    this.app.emit('changed');
+  }
+
   update(): void {
     const node = (this.node = this.target());
     this.title.textContent = node ? node.path() : '/img';
     let img: Image | null = null, msg = '';
+    const t0 = performance.now();
     if (!node) msg = 'No image: create COP nodes in /img';
     else {
       const v = this.app.scene.cook(node);
       if (node.error) msg = `${node.name}: ${node.error}`;
-      else if (v?.data instanceof Float32Array) img = v;
+      else if (isImage(v) && v.data instanceof Float32Array) img = v; // reading data runs a pending GPU pass, so it is timed too
       else msg = `${node.name} produced no image`;
     }
+    this.stats = img ? `   ${img instanceof PixelImage ? 'GPU' : 'CPU'} ${Math.round(performance.now() - t0)} ms` : '';
     this.msg.textContent = msg;
     this.img = img;
-    const [bi, be, bc] = this.built;
-    if (img && (bi !== img || be !== this.exposure || bc !== this.chan)) this.rebuild(img);
+    this.wipeBtn.disabled = !this.imgB;
+    this.wipeBtn.classList.toggle('active', this.wipe);
+    // cached COP outputs are reused objects, so identity means "unchanged"
+    const key = `${this.exposure}|${this.gamma}|${this.chan}`, stale = (i: Image, slot: number) => this.built[slot][0] !== i || this.built[slot][1] !== key;
+    if (img && stale(img, 0)) this.paint(img, this.bmp, 0);
+    if (this.imgB && this.wipe && stale(this.imgB, 1)) this.paint(this.imgB, this.bmpB, 1);
     this.draw();
   }
 
-  /** Converts the float image into the 8-bit display bitmap (exposure, channel, sRGB). */
-  private rebuild(img: Image): void {
+  /** Converts a float image into an 8-bit display bitmap (exposure, gamma, channel, sRGB). */
+  private paint(img: Image, cv: HTMLCanvasElement, slot: number): void {
     const { width: w, height: hh, data } = img;
-    this.bmp.width = w;
-    this.bmp.height = hh;
-    const g = this.bmp.getContext('2d')!, id = g.createImageData(w, hh), o = id.data, m = 2 ** this.exposure * N, ci = CHANNELS.indexOf(this.chan) - 1;
+    cv.width = w;
+    cv.height = hh;
+    const g = cv.getContext('2d')!, id = g.createImageData(w, hh), o = id.data, m = 2 ** this.exposure, ig = 1 / this.gamma, ci = CHANNELS.indexOf(this.chan) - 1;
+    const enc = (v: number) => {
+      v *= m;
+      if (ig !== 1 && v > 0) v **= ig;
+      return toSRGB[v <= 0 ? 0 : v >= 1 ? SRGB_N : (v * SRGB_N) | 0];
+    };
     for (let k = 0; k < data.length; k += 4) {
-      for (let c = 0; c < 3; c++) {
-        if (ci === 3) { o[k + c] = data[k + 3] * 255; continue; }
-        const v = data[k + (ci < 0 ? c : ci)] * m;
-        o[k + c] = toSRGB[v <= 0 ? 0 : v >= N ? N : v | 0];
-      }
+      if (ci < 0) for (let c = 0; c < 3; c++) o[k + c] = enc(data[k + c]);
+      else o[k] = o[k + 1] = o[k + 2] = ci === 3 ? data[k + 3] * 255 : enc(ci === 4 ? lum(data[k], data[k + 1], data[k + 2]) : data[k + ci]);
       o[k + 3] = 255;
     }
     g.putImageData(id, 0, 0);
-    this.built = [img, this.exposure, this.chan]; // cached COP outputs are reused objects, so identity means "unchanged"
+    this.built[slot] = [img, `${this.exposure}|${this.gamma}|${this.chan}`];
+  }
+
+  private storeB(): void {
+    if (!this.img) return this.app.status('Nothing to store', 'warn');
+    this.imgB = this.img;
+    this.labelB = `${this.node?.path() ?? ''} @${this.app.scene.frame}`;
+    this.wipe = true;
+    this.update();
+  }
+
+  /** Screen x of the wipe line, or null when the wipe is off. */
+  private wipeLine(): number | null {
+    return this.wipe && this.imgB && this.img ? this.panX + this.wipeAt * this.img.width * this.zoom : null;
   }
 
   private size(): [number, number] {
@@ -170,22 +211,66 @@ class CompView {
     g.setTransform(dpr * this.zoom, 0, 0, dpr * this.zoom, dpr * this.panX, dpr * this.panY);
     g.imageSmoothingEnabled = this.zoom < 1;
     g.drawImage(this.bmp, 0, 0);
+    const line = this.wipeLine();
+    if (line !== null) {
+      g.save();
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
+      g.beginPath();
+      g.rect(line, 0, w, hh);
+      g.clip();
+      g.setTransform(dpr * this.zoom, 0, 0, dpr * this.zoom, dpr * this.panX, dpr * this.panY);
+      g.drawImage(this.bmpB, 0, 0);
+      g.restore();
+    }
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.strokeStyle = '#555';
     g.strokeRect(this.panX - 0.5, this.panY - 0.5, img.width * this.zoom + 1, img.height * this.zoom + 1);
-    g.fillStyle = '#888';
     g.font = '11px sans-serif';
-    g.fillText(`${img.width} × ${img.height}   ${Math.round(this.zoom * 100)}%`, 8, hh - 8);
+    if (line !== null) {
+      g.fillStyle = '#ffd27a';
+      g.fillRect(line - 1, 0, 2, hh);
+      g.fillText('A', line - 14, 16);
+      g.fillText(`B  ${this.labelB}`, line + 6, 16);
+    }
+    g.fillStyle = '#888';
+    g.fillText(`${img.width} × ${img.height}   ${Math.round(this.zoom * 100)}%${this.stats}`, 8, hh - 8);
+    if (this.showHist) this.drawHistogram(g, img, w, hh);
+  }
+
+  /** Histogram of the viewed channels over 0..1 (values outside land in the end bins), bottom right. */
+  private drawHistogram(g: CanvasRenderingContext2D, img: Image, w: number, hh: number): void {
+    if (this.hist?.img !== img || this.hist.chan !== this.chan) {
+      const ci = CHANNELS.indexOf(this.chan) - 1, chans = ci < 0 ? [0, 1, 2] : [ci], bins = chans.map(() => new Uint32Array(BINS)), d = img.data;
+      const bin = (v: number) => (v <= 0 ? 0 : v >= 1 ? BINS - 1 : (v * BINS) | 0);
+      for (let k = 0; k < d.length; k += 4) chans.forEach((c, i) => bins[i][bin(c === 4 ? lum(d[k], d[k + 1], d[k + 2]) : d[k + c])]++);
+      this.hist = { img, chan: this.chan, bins };
+    }
+    const bw = 2, ph = 90, x0 = w - BINS * bw - 12, y0 = hh - ph - 24, { bins } = this.hist;
+    const peak = Math.max(1, ...bins.flatMap((b) => [...b.subarray(1, BINS - 1)])); // end bins often hold clipped spikes
+    g.fillStyle = 'rgba(0, 0, 0, 0.65)';
+    g.fillRect(x0 - 6, y0 - 6, BINS * bw + 12, ph + 22);
+    g.globalCompositeOperation = 'lighter';
+    bins.forEach((b, i) => {
+      g.fillStyle = bins.length === 1 ? '#bbb' : ['#c33', '#3b3', '#36d'][i];
+      for (let j = 0; j < BINS; j++) {
+        const v = Math.min(ph, (b[j] / peak) * ph);
+        g.fillRect(x0 + j * bw, y0 + ph - v, bw, v);
+      }
+    });
+    g.globalCompositeOperation = 'source-over';
+    g.fillStyle = '#999';
+    g.fillText('0', x0, y0 + ph + 12);
+    g.fillText('1', x0 + BINS * bw - 6, y0 + ph + 12);
   }
 
   private hover(e: PointerEvent): void {
-    const img = this.img;
-    if (!img) return;
-    const r = this.view.getBoundingClientRect();
-    const x = Math.floor((e.clientX - r.left - this.panX) / this.zoom), y = Math.floor((e.clientY - r.top - this.panY) / this.zoom);
+    if (!this.img) return;
+    const r = this.view.getBoundingClientRect(), sx = e.clientX - r.left, line = this.wipeLine();
+    const img = line !== null && sx > line ? this.imgB! : this.img;
+    const x = Math.floor((sx - this.panX) / this.zoom), y = Math.floor((e.clientY - r.top - this.panY) / this.zoom);
     if (x < 0 || y < 0 || x >= img.width || y >= img.height) return void (this.readout.textContent = '');
-    const k = (y * img.width + x) * 4, f = (v: number) => v.toFixed(4).padStart(7);
-    this.readout.textContent = `(${x}, ${y})  R${f(img.data[k])} G${f(img.data[k + 1])} B${f(img.data[k + 2])} A${f(img.data[k + 3])}`;
+    const k = (y * img.width + x) * 4, d = img.data;
+    this.readout.textContent = `${img === this.img ? '' : 'B '}(${x}, ${y})  R${fmt(d[k])} G${fmt(d[k + 1])} B${fmt(d[k + 2])} A${fmt(d[k + 3])}`;
   }
 
   private save(): void {

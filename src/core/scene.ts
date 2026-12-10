@@ -1,7 +1,7 @@
 import { Euler, Matrix4, Quaternion, Vector3 } from 'three';
 import { Geometry, Volume, type Attrib } from './geometry.ts';
 import { evalExpr } from './expr.ts';
-import { channelNames, evalChannel, evalRamp, isRamp, parmSize, type Key, type ParmDef, type ParmValue, type Ramp } from './parms.ts';
+import { channelNames, clampParm, evalChannel, evalRamp, expandParms, instanceParms, instKey, isRamp, multiCount, parmSize, resizeMulti, type Key, type ParmDef, type ParmValue, type Ramp } from './parms.ts';
 
 export * from './parms.ts';
 
@@ -157,6 +157,8 @@ export class Node {
   channels: Record<string, Key[]> = {};
   /** Spare / promoted parameters (subnets, digital assets, wrangles). */
   spare: ParmDef[] = [];
+  /** Locked parameters (Lock Parameter): `scene.setParm` and `scene.setKey` refuse to change them. */
+  lockedParms?: string[];
   /** Frozen output while the lock flag is on. */
   locked?: any;
   // ------- runtime only (not saved)
@@ -192,8 +194,9 @@ export class Node {
     const up = this.parent.owner.path();
     return (up === '/' ? '' : up) + '/' + this.name;
   }
+  /** Parm definitions, spare parms included; multiparms are followed by their instance parms (joint1, r1 …). */
   allParms(): ParmDef[] {
-    return this.spare.length ? [...this.def.parms, ...this.spare] : this.def.parms;
+    return expandParms(this.spare.length ? [...this.def.parms, ...this.spare] : this.def.parms, this);
   }
   parmDef(name: string): ParmDef | undefined {
     return this.allParms().find((p) => p.name === name);
@@ -343,7 +346,7 @@ export type NodeJSON = {
   id: string; name: string; type: string; x: number; y: number;
   parms?: Record<string, ParmValue>; inputs?: (string | null)[]; flags?: Flags;
   color?: string; comment?: string; exprLang?: string; channels?: Record<string, Key[]>; spare?: ParmDef[];
-  locked?: GeometryJSON; children?: NetworkJSON;
+  lockedParms?: string[]; locked?: GeometryJSON; children?: NetworkJSON;
 };
 export type NetworkJSON = { nodes: NodeJSON[]; boxes?: any[]; notes?: any[] };
 export type SceneJSON = {
@@ -356,8 +359,35 @@ export type GeometryJSON = {
   /** Packed prims are `[pts, closed, packedIndex, m]`, indexing `packed`. */
   points: Record<string, Attrib>; prims: ([number[], boolean] | [number[], boolean, number, number[]])[]; primAttribs: Record<string, Attrib>;
   vertexAttribs?: Record<string, Attrib>; packed?: GeometryJSON[];
-  detail: Record<string, unknown>; volumes?: { name: string; res: number[]; min: number[]; max: number[]; data: number[]; background?: number }[];
+  /** Dense volumes, or `{ kind, … }` entries written by a registered `volumeCodecs` entry (e.g. sparse grids). */
+  detail: Record<string, unknown>; volumes?: (DenseVolumeJSON | ({ kind: string } & Record<string, unknown>))[];
 };
+type DenseVolumeJSON = { kind?: undefined; name: string; res: number[]; min: number[]; max: number[]; data: number[]; background?: number };
+
+/**
+ * Custom volume serializers, tried in order before the dense fallback. `encode` returns null for volumes it doesn't
+ * handle. Feature packs register theirs at import time (src/vol/sparse.ts keeps VDBs sparse in scene files).
+ */
+export const volumeCodecs: { kind: string; encode: (v: Volume) => Record<string, unknown> | null; decode: (j: Record<string, unknown>) => Volume }[] = [];
+
+function volumeToJSON(v: Volume): NonNullable<GeometryJSON['volumes']>[number] {
+  for (const c of volumeCodecs) {
+    const j = c.encode(v);
+    if (j) return { ...j, kind: c.kind };
+  }
+  return { name: v.name, res: v.res, min: v.min, max: v.max, data: Array.from(v.data), background: v.background };
+}
+function volumeFromJSON(v: NonNullable<GeometryJSON['volumes']>[number]): Volume {
+  if (v.kind) {
+    const c = volumeCodecs.find((x) => x.kind === v.kind);
+    if (!c) throw new Error(`Unknown volume format "${v.kind}" in file`);
+    return c.decode(v);
+  }
+  const d = v as DenseVolumeJSON;
+  const vol = new Volume(d.name, d.res as any, d.min as any, d.max as any, Float32Array.from(d.data));
+  vol.background = d.background ?? 0;
+  return vol;
+}
 
 export function geoToJSON(g: Geometry): GeometryJSON {
   const shared = new Map<Geometry, number>(), packed: GeometryJSON[] = [];
@@ -371,7 +401,7 @@ export function geoToJSON(g: Geometry): GeometryJSON {
     points: g.points, prims, primAttribs: g.primAttribs, detail: g.detail,
     ...(Object.keys(g.vertexAttribs).length ? { vertexAttribs: g.vertexAttribs } : {}),
     ...(packed.length ? { packed } : {}),
-    volumes: g.volumes.map((v) => ({ name: v.name, res: v.res, min: v.min, max: v.max, data: Array.from(v.data), background: v.background })),
+    volumes: g.volumes.map(volumeToJSON),
   };
 }
 export function geoFromJSON(j: GeometryJSON): Geometry {
@@ -383,11 +413,7 @@ export function geoFromJSON(j: GeometryJSON): Geometry {
   g.prims = (j.prims ?? []).map(([pts, closed, pk, m]) => (pk !== undefined && packed[pk] ? { pts: [...pts], closed, packed: { geo: packed[pk], m: [...m!] } } : { pts: [...pts], closed }));
   g.validateVertexAttribs();
   g.detail = structuredClone(j.detail ?? {});
-  g.volumes = (j.volumes ?? []).map((v) => {
-    const vol = new Volume(v.name, v.res as any, v.min as any, v.max as any, Float32Array.from(v.data));
-    vol.background = v.background ?? 0;
-    return vol;
-  });
+  g.volumes = (j.volumes ?? []).map(volumeFromJSON);
   return g;
 }
 
@@ -400,6 +426,8 @@ for (const [name, ctx] of MANAGERS)
 defineNode({ context: 'root', type: 'root', label: 'Root', inputs: 0, parms: [], hidden: true });
 
 const TIME_RE = /\$(F|FF|T)\b|\b(ch[a-z]*|point|prim|detail|bbox|centroid|npoints|nprims)\s*\(/;
+/** Empty geometry handed to unconnected SOP inputs, per node and input slot. */
+const emptyInputs = new WeakMap<Node, Geometry[]>();
 
 export class Scene {
   root: Node;
@@ -471,11 +499,19 @@ export class Scene {
 
   // ------------------------------------------------------------------------------- parameters
 
+  /** Sets a raw value (number, expression string …). A multiparm's value is its instance count. Locked parms throw. */
   setParm(node: Node, name: string, value: ParmValue): void {
-    node.parms[name] = value;
+    if (node.lockedParms?.includes(name)) throw new Error(`${node.path()}: parameter "${name}" is locked`);
+    const d = node.parmDef(name);
+    if (d?.type === 'multi') {
+      // a typo must not wipe every instance: the count has to be a plain number
+      if (value === '' || !Number.isFinite(Number(value))) throw new Error(`${node.path()}: "${name}" needs a number of instances, not "${value}"`);
+      resizeMulti(node, d, Number(value));
+    } else node.parms[name] = value;
     this.touch();
   }
 
+  /** Evaluated parms for cooking. Multiparms give one object per instance (p.joints[0].joint); instance parms have no own key. */
   evalParms(node: Node, frame = this.frame): Record<string, any> {
     const out: Record<string, any> = {};
     let timeDep = false;
@@ -483,7 +519,7 @@ export class Scene {
     const re = node.exprLang && node.exprLang !== 'hscript' ? /frame|time|\bch\w*\s*\(|eval/ : TIME_RE;
     const timeRef = (r: unknown) => typeof r === 'string' && re.test(r);
     for (const d of node.allParms()) {
-      out[d.name] = this.evalParm(node, d, frame, 0);
+      if (!d.multi) out[d.name] = this.evalParm(node, d, frame, 0);
       const raw = node.parms[d.name];
       if (!timeDep && (timeRef(raw) || (Array.isArray(raw) && raw.some(timeRef)))) timeDep = true;
       if (!timeDep) for (const c of channelNames(d)) if ((node.channels[c]?.length ?? 0) > 1) timeDep = true;
@@ -502,8 +538,10 @@ export class Scene {
     const raw = node.parms[d.name] ?? d.default;
     const chans = channelNames(d);
     switch (d.type) {
-      case 'float': return this.comp(node, chans[0], raw, frame, depth);
-      case 'int': return Math.round(this.comp(node, chans[0], raw, frame, depth));
+      case 'float': return clampParm(d, this.comp(node, chans[0], raw, frame, depth));
+      case 'int': return clampParm(d, Math.round(this.comp(node, chans[0], raw, frame, depth)));
+      case 'multi': return Array.from({ length: multiCount(d, node) }, (_, i) =>
+        Object.fromEntries(instanceParms(d, i + 1).map((x, k) => [instKey(d.template![k]), this.evalParm(node, x, frame, depth)])));
       case 'toggle': return !!this.comp(node, chans[0], raw, frame, depth);
       case 'vec2': case 'vec3': case 'vec4': case 'color': {
         const arr = Array.isArray(raw) ? raw : [raw];
@@ -619,6 +657,7 @@ export class Scene {
     const pname = path.slice(i + 1);
     const defs = target.allParms();
     const d = defs.find((p) => p.name === pname);
+    if (d?.type === 'multi') return multiCount(d, target);
     if (d) {
       const v = this.evalParm(target, d, frame, depth);
       return Array.isArray(v) ? v[0] : v;
@@ -632,6 +671,8 @@ export class Scene {
 
   /** Sets (or replaces) a keyframe on a channel. */
   setKey(node: Node, chan: string, f: number, v: number): void {
+    const locked = node.lockedParms?.length ? node.allParms().find((d) => node.lockedParms!.includes(d.name) && channelNames(d).includes(chan)) : undefined;
+    if (locked) throw new Error(`${node.path()}: parameter "${locked.name}" is locked`);
     const old = node.channels[chan]?.find((k) => k.f === f); // re-keying keeps interpolation and slope
     const keys = (node.channels[chan] ?? []).filter((k) => k.f !== f);
     keys.push({ ...old, f, v });
@@ -671,7 +712,8 @@ export class Scene {
         node.sig = undefined; // the cached output is now the pass-through, not this node's result
         return (node.out = [c ? this.cook(c.node, frame, c.out) : this.emptyFor(def.context)]);
       }
-      const n = def.inputs === Infinity ? node.inputs.length : Math.min(def.inputs, node.inputs.length);
+      // every declared input gets a slot (null when unconnected; SOPs then get empty geometry), as ARCHITECTURE.md promises
+      const n = def.inputs === Infinity ? node.inputs.length : def.inputs;
       let inputs: any[] = [];
       for (let i = 0; i < n; i++) {
         const c = node.inputConn(i);
@@ -686,7 +728,12 @@ export class Scene {
       if (sig !== undefined && sig === node.sig && node.out) return node.out;
       const min = def.minInputs ?? 0;
       for (let i = 0; i < min; i++) if (inputs[i] === null || inputs[i] === undefined) throw new Error(`Input ${i + 1} (${def.inputLabels?.[i] ?? 'input'}) is not connected`);
-      if (def.context === 'sop') inputs = inputs.map((v) => v ?? new Geometry());
+      if (def.context === 'sop') {
+        // one empty geometry per node slot: a stable uid keeps nodes that cache by input uid (attribvop …) cached
+        let empties = emptyInputs.get(node);
+        if (!empties) emptyInputs.set(node, (empties = []));
+        inputs = inputs.map((v, i) => v ?? (empties![i] ??= new Geometry()));
+      }
       node.warning = undefined;
       const res = def.cook ? def.cook(inputs, p, this.cookContext(node, frame)) : null;
       node.out = (def.outputs ?? 1) > 1 ? res : [res];
@@ -773,6 +820,7 @@ export class Scene {
     if (n.comment) j.comment = n.comment;
     if (Object.keys(n.channels).length) j.channels = structuredClone(n.channels);
     if (n.spare.length) j.spare = n.spare.map((p) => ({ ...p, hideWhen: undefined }));
+    if (n.lockedParms?.length) j.lockedParms = [...n.lockedParms];
     if (n.flags.lock && n.locked instanceof Geometry) j.locked = geoToJSON(n.locked);
     if (n.net) j.children = this.netToJSON(n.net); // asset instances keep their (possibly edited) contents
     return j;
@@ -804,6 +852,7 @@ export class Scene {
       n.comment = nj.comment;
       n.channels = nj.channels ? structuredClone(nj.channels) : {};
       n.spare = Array.isArray(nj.spare) ? nj.spare : [];
+      if (Array.isArray(nj.lockedParms)) n.lockedParms = nj.lockedParms.filter((s) => typeof s === 'string');
       if (nj.locked) n.locked = geoFromJSON(nj.locked);
       net.nodes.set(id, n);
       this.nodesById.set(id, n);

@@ -1,11 +1,15 @@
 import type { App } from '../../app.ts';
-import { CONTEXT_INFO, nodeDefs, registry, type Flags, type Network, type Node, type NodeDef, type NetworkJSON, type NodeJSON } from '../../core/scene.ts';
-import { Geometry } from '../../core/geometry.ts';
+import { CONTEXT_INFO, defKey, nodeDefs, registry, type Flags, type Network, type Node, type NodeDef, type NetworkJSON, type NodeJSON } from '../../core/scene.ts';
+import { Geometry, type AttribClass } from '../../core/geometry.ts';
+import { Stage } from '../../lop/stage.ts';
 import { drag, esc, h, isTyping } from '../dom.ts';
 import { iconSvg } from '../icons.ts';
 import { showMenu, type MenuItem } from '../menu.ts';
 import { registerPane } from '../panes.ts';
 import { formDialog } from '../dialog.ts';
+import {
+  addDot, fuzzyRank, layoutPositions, NODE_SHAPES, nodeShape, pruneDots, quickMark, removeDots, setNodeShape, setQuickMark, wireDots, type Dot,
+} from './ui_logic.ts';
 import './network.css';
 
 /** dataTransfer type used to drag node types into the network editor (Asset Browser). */
@@ -19,7 +23,8 @@ type Pt = { x: number; y: number };
 type View = { x: number; y: number; z: number };
 export type NetBox = { id: string; x: number; y: number; w: number; h: number; title: string; color: string; nodes: string[]; collapsed?: boolean };
 export type NetNote = { id: string; x: number; y: number; w: number; h: number; text: string; color: string };
-type Wire = { src: Node; out: number; dst: Node; idx: number; a: Pt; ah: boolean; b: Pt; bh: boolean };
+/** A drawn wire: from output `out` of `src` (at `a`) through its dots to input `idx` of `dst` (at `b`); `ah`/`bh` = horizontal ends. */
+type Wire = { src: Node; out: number; dst: Node; idx: number; a: Pt; ah: boolean; b: Pt; bh: boolean; dots: Dot[] };
 
 /** Node / box / note colour palette (Z menu, right-click > Set Color). */
 export const PALETTE: [string, string][] = [
@@ -33,6 +38,28 @@ export const nodeIcon = (n: Node): string | undefined => n.def.icon ?? (n.contex
 
 let clipboard: NetworkJSON | null = null;
 const uid = () => Math.random().toString(36).slice(2, 9);
+
+// Tab menu favorites and recent node types are user preferences (like Houdini's), so they live in localStorage, not the scene.
+const FAV = 'nodeforge.tab.favorites', RECENT = 'nodeforge.tab.recent';
+const prefs = (key: string): string[] => {
+  try {
+    const v = JSON.parse(localStorage.getItem(key) ?? '[]');
+    return Array.isArray(v) ? v.filter((s) => typeof s === 'string') : [];
+  } catch {
+    return [];
+  }
+};
+const savePrefs = (key: string, v: string[]) => { try { localStorage.setItem(key, JSON.stringify(v)); } catch { /* full storage: a lost pin is harmless */ } };
+/** Pinned node type keys ('sop/box'), shared by the Tab menu and the Asset Browser. */
+export const favorites = (): string[] => prefs(FAV);
+export function toggleFavorite(key: string): void {
+  const f = favorites();
+  savePrefs(FAV, f.includes(key) ? f.filter((k) => k !== key) : [...f, key]);
+}
+const pushRecent = (key: string) => savePrefs(RECENT, [key, ...prefs(RECENT).filter((k) => k !== key)].slice(0, 20));
+
+const LOCK_BADGE = '<svg viewBox="0 0 16 16" width="100%" height="100%"><circle cx="8" cy="8" r="7" fill="#c8423c" stroke="#000" stroke-width=".8"/><rect x="4.8" y="7.2" width="6.4" height="4.8" rx=".8" fill="#fff"/><path d="M6.2 7.4V6a1.8 1.8 0 0 1 3.6 0v1.4" stroke="#fff" stroke-width="1.3" fill="none"/></svg>';
+const BYPASS_BADGE = '<svg viewBox="0 0 16 16" width="100%" height="100%"><circle cx="8" cy="8" r="7" fill="#e6c63a" stroke="#000" stroke-width=".8"/><path d="M4.6 11.4l6.8-6.8" stroke="#000" stroke-width="2" stroke-linecap="round"/></svg>';
 
 // ------------------------------------------------------------------------------------ node geometry
 
@@ -74,13 +101,30 @@ function pathD(a: Pt, ah: boolean, b: Pt, bh: boolean): string {
   const [c, d] = ctrl(a, ah, b, bh);
   return `M${a.x},${a.y} C${c.x},${c.y} ${d.x},${d.y} ${b.x},${b.y}`;
 }
-function wirePts(w: { a: Pt; ah: boolean; b: Pt; bh: boolean }, steps = 16): Pt[] {
-  const { a, b } = w, [c, d] = ctrl(a, w.ah, b, w.bh), out: Pt[] = [];
+type Seg = { a: Pt; ah: boolean; b: Pt; bh: boolean };
+/** Bezier segments of a wire; dots keep the flow direction of the destination (down, or right in VOPs). */
+function segs(w: Wire): Seg[] {
+  const pts = [w.a, ...w.dots, w.b];
+  return pts.slice(1).map((b, i) => ({ a: pts[i], ah: i ? w.bh : w.ah, b, bh: w.bh }));
+}
+const wireD = (w: Wire) => segs(w).map((s, i) => { const [c, d] = ctrl(s.a, s.ah, s.b, s.bh); return `${i ? '' : `M${s.a.x},${s.a.y} `}C${c.x},${c.y} ${d.x},${d.y} ${s.b.x},${s.b.y}`; }).join(' ');
+function segPts(s: Seg, steps = 16): Pt[] {
+  const { a, b } = s, [c, d] = ctrl(a, s.ah, b, s.bh), out: Pt[] = [];
   for (let i = 0; i <= steps; i++) {
     const t = i / steps, u = 1 - t, k0 = u * u * u, k1 = 3 * u * u * t, k2 = 3 * u * t * t, k3 = t * t * t;
     out.push({ x: k0 * a.x + k1 * c.x + k2 * d.x + k3 * b.x, y: k0 * a.y + k1 * c.y + k2 * d.y + k3 * b.y });
   }
   return out;
+}
+const wirePts = (w: Wire): Pt[] => segs(w).flatMap((s) => segPts(s));
+/** Distance from `p` to the wire and the index of the closest segment (= where a new dot goes in `w.dots`). */
+function wireHit(w: Wire, p: Pt): { d: number; seg: number } {
+  let best = { d: Infinity, seg: 0 };
+  segs(w).forEach((s, k) => {
+    const pts = segPts(s);
+    for (let i = 1; i < pts.length; i++) { const d = segDist(p, pts[i - 1], pts[i]); if (d < best.d) best = { d, seg: k }; }
+  });
+  return best;
 }
 function segDist(p: Pt, a: Pt, b: Pt): number {
   const dx = b.x - a.x, dy = b.y - a.y, l = dx * dx + dy * dy;
@@ -92,6 +136,40 @@ function segsCross(a: Pt, b: Pt, c: Pt, d: Pt): boolean {
   return o(a, b, c) !== o(a, b, d) && o(c, d, a) !== o(c, d, b);
 }
 
+/** Info-window lines for one cooked output (geometry, USD stage, or anything else). */
+function outputSummary(v: unknown): string[] {
+  if (v instanceof Geometry) {
+    const g = v, packed = g.prims.filter((p) => p.packed).length, open = g.prims.filter((p) => !p.packed && !p.closed).length;
+    const L = [`<b>${g.numPoints.toLocaleString()}</b> points · <b>${g.prims.length.toLocaleString()}</b> primitives · <b>${g.numVertices.toLocaleString()}</b> vertices` +
+      (packed || open ? ` <span class="muted">(${(g.prims.length - packed - open).toLocaleString()} polygons, ${open.toLocaleString()} polylines, ${packed.toLocaleString()} packed)</span>` : '')];
+    const attrs = (set: Record<string, { size: number; type?: string }>) =>
+      Object.entries(set).filter(([k]) => !k.startsWith('group:')).map(([k, a]) => `${esc(k)}<span class="muted">${a.type === 'string' ? ' (s)' : a.size > 1 ? `[${a.size}]` : ''}</span>`).join(', ');
+    for (const [label, set] of [['Point', g.points], ['Vertex', g.vertexAttribs], ['Primitive', g.primAttribs]] as const) {
+      const s = attrs(set);
+      if (s) L.push(`${label} attributes: ${s}`);
+    }
+    if (Object.keys(g.detail).length) L.push(`Detail attributes: ${esc(Object.keys(g.detail).join(', '))}`);
+    const groups = (['point', 'vertex', 'prim'] as AttribClass[]).flatMap((c) => g.groupNames(c).map((name) => `${esc(name)} <span class="muted">(${c} · ${(g.group(c, name) ?? []).filter(Boolean).length})</span>`));
+    if (groups.length) L.push(`Groups: ${groups.join(', ')}`);
+    if (g.volumes.length) L.push(`Volumes: ${g.volumes.map((vol) => `${esc(vol.name || 'volume')} <span class="muted">${vol.res.join('×')}</span>`).join(', ')}`);
+    if (g.numPoints) {
+      const b = g.bbox(), f = (a: number[]) => a.map((x) => x.toFixed(2)).join(', ');
+      L.push(`Bounds: ${f(b.min.toArray())} → ${f(b.max.toArray())} <span class="muted">size ${f(b.max.clone().sub(b.min).toArray())}</span>`);
+    }
+    return L;
+  }
+  if (v instanceof Stage) {
+    const types = new Map<string, number>();
+    for (const p of v.flat().prims.values()) if (p.type) types.set(p.type, (types.get(p.type) ?? 0) + 1);
+    return [`USD stage: <b>${v.prims.size}</b> prims${types.size ? ` <span class="muted">(${[...types].map(([t, c]) => `${c} ${esc(t)}`).join(', ')})</span>` : ''}`];
+  }
+  if (v === null || v === undefined) return ['<span class="muted">No output cooked yet</span>'];
+  const o = v as Record<string, unknown>;
+  if (typeof o.width === 'number' && typeof o.height === 'number') return [`Image: ${o.width}×${o.height}`];
+  if (Array.isArray(v)) return [`${v.length} items`];
+  return [`Output: ${esc(Object.keys(o).slice(0, 8).join(', ') || typeof v)}`];
+}
+
 // ------------------------------------------------------------------------------------ pane
 
 export class NetworkPane {
@@ -100,13 +178,14 @@ export class NetworkPane {
   private canvas: HTMLDivElement;
   private back: HTMLDivElement; // network boxes and sticky notes
   private svg: SVGSVGElement; // wires
+  private dotLayer: HTMLDivElement; // network dots
   private layer: HTMLDivElement; // nodes
   private over: SVGSVGElement; // temp wire, selection band, cut line
   private crumbs: HTMLDivElement;
   private search: HTMLInputElement;
   private mini: HTMLCanvasElement;
   private ctxLabel: HTMLDivElement;
-  private toggles: Record<'info' | 'mini', HTMLButtonElement>;
+  private toggles: Record<'info' | 'cook' | 'mini', HTMLButtonElement>;
   private views = new Map<string, View>();
   private els = new Map<string, { el: HTMLDivElement; sig: string; x: number; y: number }>();
   private extras = new Map<string, HTMLElement>();
@@ -118,10 +197,12 @@ export class NetworkPane {
   private band: { x0: number; y0: number; x1: number; y1: number } | null = null;
   private cut: Pt[] | null = null;
   private insert: Wire | null = null;
-  private picked = new Set<string>(); // selected box / note ids
+  private picked = new Set<string>(); // selected box / note / dot ids
   private found = new Set<Node>();
   private yHeld = false;
   private showInfo = false;
+  private showCook = false;
+  private cookMax = 1;
   private showMini = false;
   private pendingFrame = false;
   private miniMap = { s: 1, ox: 0, oy: 0 };
@@ -136,8 +217,9 @@ export class NetworkPane {
     this.svg = svg('nw-wires');
     this.over = svg('nw-over');
     this.back = h('div', { className: 'nw-back' });
+    this.dotLayer = h('div', { className: 'nw-dots' });
     this.layer = h('div', { className: 'nw-layer' });
-    this.canvas = h('div', { className: 'nw-canvas' }, this.back, this.svg, this.layer, this.over);
+    this.canvas = h('div', { className: 'nw-canvas' }, this.back, this.svg, this.dotLayer, this.layer, this.over);
     this.ctxLabel = h('div', { className: 'nw-ctx' });
     this.mini = h('canvas', { className: 'nw-mini', width: 200, height: 130, hidden: true, title: 'Network overview (click to pan)' });
     this.el = h('div', { className: 'nw-area', tabIndex: 0 }, this.canvas, this.ctxLabel, this.mini);
@@ -146,9 +228,10 @@ export class NetworkPane {
     const tog = (label: string, title: string, fn: () => void) => h('button', { className: 'nw-tb', title, 'aria-label': title, onclick: fn }, label);
     this.toggles = {
       info: tog('ⓘ', 'Show node info (point counts, cook time)', () => { this.showInfo = !this.showInfo; this.render(); }),
+      cook: tog('⏱', 'Cook time overlay (bar per node, relative to the slowest)', () => { this.showCook = !this.showCook; this.render(); }),
       mini: tog('▣', 'Show network overview', () => { this.showMini = !this.showMini; this.render(); }),
     };
-    host.append(h('div', { className: 'nw-bar' }, this.crumbs, h('span', { className: 'grow' }), this.search, this.toggles.info, this.toggles.mini), this.el);
+    host.append(h('div', { className: 'nw-bar' }, this.crumbs, h('span', { className: 'grow' }), this.search, this.toggles.info, this.toggles.cook, this.toggles.mini), this.el);
 
     this.el.addEventListener('pointerdown', (e) => this.onDown(e));
     this.el.addEventListener('pointermove', (e) => {
@@ -280,8 +363,9 @@ export class NetworkPane {
     const before = this.boxes.length + this.notes.length;
     this.net.boxes = this.boxes.filter((b) => !this.picked.has(b.id));
     this.net.notes = this.notes.filter((n) => !this.picked.has(n.id));
+    const dots = removeDots(this.app.scene, this.picked);
     this.picked.clear();
-    if (!sel.length && before === this.boxes.length + this.notes.length) return;
+    if (!sel.length && !dots && before === this.boxes.length + this.notes.length) return;
     for (const node of sel) {
       // splice out: reconnect first input to whatever this node fed (Houdini behavior)
       const src = node.inputs[0] ?? null;
@@ -297,6 +381,7 @@ export class NetworkPane {
       if (wasDisplay && srcNode && this.net.context !== 'obj') this.net.setDisplay(srcNode);
     }
     for (const b of this.boxes) b.nodes = b.nodes.filter((id) => this.net.nodes.has(id));
+    pruneDots(this.app.scene);
     this.app.select([]);
     this.app.changed();
   }
@@ -305,8 +390,9 @@ export class NetworkPane {
   private addCopies(nodes: NodeJSON[], dx: number, dy: number): Node[] {
     const obj = this.net.context === 'obj';
     const json = nodes.map((n) => ({ ...n, x: n.x + dx, y: n.y + dy, flags: obj ? n.flags : { ...n.flags, display: false, render: false } }));
-    const created = this.app.scene.loadNetwork(this.net, { nodes: json }, true);
+    const sc = this.app.scene, created = sc.loadNetwork(this.net, { nodes: json }, true);
     if (!obj && this.net.context !== 'root' && !this.net.displayNode() && created.length) this.net.setDisplay(created.at(-1)!);
+    created.forEach((n, i) => { const s = nodeShape(sc, nodes[i]); if (s !== 'rect') setNodeShape(sc, n, s); }); // shapes are keyed by id
     return created;
   }
   copy(): void {
@@ -327,34 +413,52 @@ export class NetworkPane {
     }
   }
 
-  /** Arranges nodes by dependency depth (Houdini "L"): rows top→bottom, or columns left→right in VOP networks. */
+  /** Houdini "L": lays out the selection (or everything) by dependency, rows top→bottom (columns left→right in VOPs). */
   layout(): void {
     const sel = this.selected();
     const list = sel.length > 1 ? sel : this.visibleNodes();
     if (!list.length) return;
-    const depth = new Map<Node, number>();
-    const d = (n: Node, seen = new Set<Node>()): number => {
-      if (depth.has(n)) return depth.get(n)!;
-      if (seen.has(n)) return 0;
-      seen.add(n);
-      let m = 0;
-      n.inputs.forEach((_, i) => { const c = n.inputConn(i); if (c && list.includes(c.node)) m = Math.max(m, d(c.node, seen) + 1); });
-      depth.set(n, m);
-      return m;
-    };
-    list.forEach((n) => d(n));
-    const rows = new Map<number, Node[]>();
-    for (const n of list) rows.set(depth.get(n)!, [...(rows.get(depth.get(n)!) ?? []), n]);
-    const x0 = Math.min(...list.map((n) => n.x)), y0 = Math.min(...list.map((n) => n.y));
-    if (this.net.context === 'vop') {
-      const colW = Math.max(...list.map((n) => nodeSize(n).w)) + 70;
-      for (const [c, ns] of rows) {
-        let y = y0;
-        for (const n of ns.sort((a, b) => a.y - b.y)) { n.x = x0 + c * colW; n.y = y; y += nodeSize(n).h + 30; }
-      }
-    } else for (const [r, ns] of rows) ns.sort((a, b) => a.x - b.x).forEach((n, i) => { n.x = x0 + i * (W + 100); n.y = y0 + r * 70; });
+    const items = list.map((n) => ({ id: n.id, x: n.x, y: n.y, ...nodeSize(n), ins: n.inputs.map((_, i) => n.inputConn(i)?.node.id ?? '') }));
+    const pos = layoutPositions(items, this.net.context === 'vop');
+    for (const n of list) Object.assign(n, pos.get(n.id));
     this.fitBoxes(list);
     this.app.changed();
+  }
+
+  /**
+   * Shift+A: lines the selection up with the current node, as a row or a column (whichever it already is closer to),
+   * keeping the order along the line and pushing apart nodes that would overlap.
+   */
+  align(): void {
+    const sel = this.selected(), cur = this.app.current;
+    if (sel.length < 2 || !cur || !sel.includes(cur)) return this.app.status('Select two or more nodes to align (the last one selected stays put)', 'warn');
+    const span = (k: 'x' | 'y') => Math.max(...sel.map((n) => n[k])) - Math.min(...sel.map((n) => n[k]));
+    const row = span('x') >= span('y'), k = row ? 'x' : 'y';
+    const order = [...sel].sort((a, b) => a[k] - b[k] || a.id.localeCompare(b.id)), c = order.indexOf(cur);
+    const gap = (n: Node) => (row ? nodeSize(n).w + (isVop(n) ? 30 : 100) : nodeSize(n).h + 20); // SOP names sit right of the node
+    for (const n of order) if (row) n.y = cur.y; else n.x = cur.x;
+    // push overlapping nodes away from the current one, which stays put
+    for (let i = c + 1; i < order.length; i++) order[i][k] = Math.max(order[i][k], order[i - 1][k] + gap(order[i - 1]));
+    for (let i = c - 1; i >= 0; i--) order[i][k] = Math.min(order[i][k], order[i + 1][k] - gap(order[i]));
+    this.fitBoxes(sel);
+    this.app.changed();
+  }
+
+  /** Ctrl+1–5: remembers the current network and view. */
+  setMark(slot: number): void {
+    const v = this.view;
+    setQuickMark(this.app.scene, slot, { path: this.net.path(), ...v });
+    this.app.commit(); // saved with the scene, without a full 'changed' redraw
+    this.app.status(`Quick mark ${slot} set: ${this.net.path()}`);
+  }
+  /** 1–5: jumps to a quick mark. */
+  jumpMark(slot: number): void {
+    const m = quickMark(this.app.scene, slot), net = m && this.app.scene.node(m.path)?.net;
+    if (!m || !net) return this.app.status(m ? `Quick mark ${slot}: ${m.path} no longer exists` : `Quick mark ${slot} is not set (Ctrl+${slot} sets it)`, 'warn');
+    this.views.set(m.path, { x: m.x, y: m.y, z: m.z });
+    if (net === this.net) this.render();
+    else this.app.setCwd(net);
+    this.app.status(`Quick mark ${slot}: ${m.path}`);
   }
 
   /** Frames the given nodes (default: everything) in the view. */
@@ -447,11 +551,18 @@ export class NetworkPane {
     for (const n of this.notes) if (this.picked.has(n.id)) n.color = c || '#d9cc7a';
     this.app.changed();
   }
-  /** Houdini "Z": colour swatches at the mouse. */
-  private openPalette(): void {
+  private setShape(s: string): void {
+    for (const n of this.selected()) setNodeShape(this.app.scene, n, s);
+    this.app.changed();
+  }
+  /** Houdini "C" (colour swatches) and "Z" (node shapes) palettes at the mouse. */
+  private openPalette(kind: 'color' | 'shape'): void {
     const r = this.el.getBoundingClientRect();
-    const pal = h('div', { className: 'nw-palette', role: 'menu', 'aria-label': 'Node color' });
-    for (const [label, c] of PALETTE) {
+    const pal = h('div', { className: 'nw-palette' + (kind === 'shape' ? ' shapes' : ''), role: 'menu', 'aria-label': kind === 'shape' ? 'Node shape' : 'Node color' });
+    if (kind === 'shape')
+      for (const [s, label] of NODE_SHAPES)
+        pal.append(h('button', { title: label, 'aria-label': label, onclick: () => { close(); this.setShape(s); } }, h('i', { className: `nw-shape sh-${s}` })));
+    else for (const [label, c] of PALETTE) {
       const b = pal.appendChild(h('button', { className: c ? '' : 'none', title: label, 'aria-label': label, onclick: () => { close(); this.setColor(c); } }));
       if (c) b.style.background = c;
     }
@@ -466,9 +577,11 @@ export class NetworkPane {
   onKey(e: KeyboardEvent): boolean {
     if (isTyping(e)) return false;
     const k = e.key, lk = k.toLowerCase(), ctrl = e.ctrlKey || e.metaKey;
+    const slot = e.shiftKey || e.altKey ? 0 : +(/^Digit([1-5])$/.exec(e.code)?.[1] ?? 0); // quick marks
     if (k === 'Tab') return this.openTabMenu(), true;
     if (k === 'Delete' || k === 'Backspace') return this.deleteSelected(), true;
     if (ctrl) {
+      if (slot) return this.setMark(slot), true;
       if (lk === 'c') return this.copy(), true;
       if (lk === 'x') return this.copy(), this.deleteSelected(), true;
       if (lk === 'v') return this.paste(), true;
@@ -479,8 +592,11 @@ export class NetworkPane {
     if (e.shiftKey) {
       if (lk === 'o') return this.addBox(), true;
       if (lk === 'p') return this.addNote(), true;
+      if (lk === 'a') return this.align(), true;
+      if (lk === 'c') return void this.app.run('node.collapse'), true;
       return false;
     }
+    if (slot) return this.jumpMark(slot), true;
     const cur = this.app.current?.parent === this.net ? this.app.current : null;
     switch (lk) {
       case 'enter': case 'i': if (cur?.net) this.app.dive(cur); return true;
@@ -490,7 +606,8 @@ export class NetworkPane {
       case 'l': this.layout(); return true;
       case 'r': if (cur) this.setDisplay(cur); return true;
       case 'q': if (cur) this.toggleFlag(cur, 'bypass'); return true;
-      case 'z': this.openPalette(); return true;
+      case 'z': this.openPalette('shape'); return true;
+      case 'c': this.openPalette('color'); return true;
       case 'y': this.setCutMode(true); return true;
       case '`': this.search.focus(); this.search.select(); return true;
       case 'escape': this.picked.clear(); this.closeTabMenu(); this.render(); return true;
@@ -508,6 +625,7 @@ export class NetworkPane {
     const x0 = e.clientX, y0 = e.clientY, start = this.toCanvas(x0, y0);
 
     if (e.button === 0 && this.yHeld) return this.cutDrag(start);
+    if (e.button === 0 && t.dataset.dot) return this.dotDown(t.dataset.dot, e);
     const part = t.dataset.part;
     const boxEl = t.closest<HTMLElement>('[data-box]'), noteEl = t.closest<HTMLElement>('[data-note]');
     if (e.button === 0 && (boxEl || noteEl) && part) {
@@ -537,6 +655,11 @@ export class NetworkPane {
     if (e.button === 2) return;
     if (!node) {
       if (e.button === 0 && !e.altKey) return this.bandSelect(start, e);
+      if (e.button === 0) {
+        // Alt+click a wire: drop a dot there (purely visual routing), then drag it
+        const hit = this.wires.map((w) => ({ w, ...wireHit(w, start) })).sort((a, b) => a.d - b.d)[0];
+        if (hit && hit.d < 8 / this.view.z) return this.addDotAt(hit.w, hit.seg, start, e);
+      }
       const v = this.view, p0 = { x: v.x, y: v.y };
       return drag((m) => { v.x = p0.x + m.clientX - x0; v.y = p0.y + m.clientY - y0; this.applyView(); });
     }
@@ -545,7 +668,8 @@ export class NetworkPane {
     const flag = t.dataset.flag as 'display' | 'bypass' | 'lock' | 'template' | undefined;
     if (flag) return flag === 'display' ? this.setDisplay(node) : this.toggleFlag(node, flag);
 
-    if (!e.shiftKey && !e.ctrlKey) this.picked.clear();
+    // clicking into the selection keeps picked dots so they move with it
+    if (!e.shiftKey && !e.ctrlKey) this.picked = new Set(this.app.selection.includes(node) ? [...this.picked].filter((id) => id.startsWith('dot_')) : []);
     if (e.ctrlKey) this.app.select(this.app.selection.includes(node) ? this.app.selection.filter((n) => n !== node) : [...this.app.selection, node]);
     else if (e.shiftKey) this.app.select([node], true);
     else if (!this.app.selection.includes(node)) this.app.select([node]);
@@ -565,15 +689,16 @@ export class NetworkPane {
     this.dragNodes(moving, x0, y0, e.altKey);
   }
 
+  /** Drags nodes plus the picked dots; a single unwired node dropped on a wire is spliced in. */
   private dragNodes(moving: Node[], x0: number, y0: number, created: boolean): void {
-    const starts = moving.map((n) => ({ n, x: n.x, y: n.y }));
+    const starts = [...moving, ...this.pickedDots()].map((o) => ({ o, x: o.x, y: o.y }));
     const n0 = moving[0];
     const canInsert = moving.length === 1 && n0.def.inputs > 0 && !n0.inputs.some(Boolean) && !n0.outputs().length;
     let moved = false;
     drag((m) => {
       moved = true;
       const z = this.view.z;
-      for (const s of starts) { s.n.x = s.x + (m.clientX - x0) / z; s.n.y = s.y + (m.clientY - y0) / z; }
+      for (const s of starts) { s.o.x = s.x + (m.clientX - x0) / z; s.o.y = s.y + (m.clientY - y0) / z; }
       if (canInsert) this.insert = this.wireNear(this.center(n0), nodeSize(n0).h / 2 + 8, n0);
       this.fitBoxes(moving);
       this.render();
@@ -592,6 +717,23 @@ export class NetworkPane {
       if (moved) this.updateMembership(moving);
       if (moved || created) this.app.changed();
     });
+  }
+
+  private pickedDots(): Dot[] {
+    return this.wires.flatMap((w) => w.dots).filter((d) => this.picked.has(d.id));
+  }
+  private addDotAt(w: Wire, seg: number, p: Pt, e: PointerEvent): void {
+    const d = addDot(this.app.scene, w.dst, w.idx, seg, p.x, p.y, 'dot_' + uid());
+    this.picked = new Set([d.id]);
+    this.app.select([]);
+    this.render();
+    this.dragNodes([], e.clientX, e.clientY, true);
+  }
+  private dotDown(id: string, e: PointerEvent): void {
+    if (e.shiftKey || e.ctrlKey) { if (!this.picked.delete(id)) this.picked.add(id); }
+    else if (!this.picked.has(id)) { this.picked = new Set([id]); this.app.select([]); }
+    this.render();
+    this.dragNodes(this.selected(), e.clientX, e.clientY, false);
   }
 
   private wireNear(p: Pt, maxD: number, exclude: Node): Wire | null {
@@ -617,7 +759,9 @@ export class NetworkPane {
       const [ax, bx] = [Math.min(b.x0, b.x1), Math.max(b.x0, b.x1)], [ay, by] = [Math.min(b.y0, b.y1), Math.max(b.y0, b.y1)];
       const click = Math.abs(u.clientX - x0) + Math.abs(u.clientY - y0) < 4;
       const hit = click ? [] : this.visibleNodes().filter((n) => { const s = nodeSize(n); return n.x + s.w > ax && n.x < bx && n.y + s.h > ay && n.y < by; });
+      const dots = click ? [] : this.wires.flatMap((w) => w.dots).filter((d) => d.x > ax && d.x < bx && d.y > ay && d.y < by);
       if (!add && !toggle) this.picked.clear();
+      for (const d of dots) if (!(toggle && this.picked.delete(d.id))) this.picked.add(d.id);
       if (toggle) this.app.select([...this.app.selection.filter((n) => !hit.includes(n)), ...hit.filter((n) => !this.app.selection.includes(n))]);
       else this.app.select(hit, add);
       this.render();
@@ -716,6 +860,12 @@ export class NetworkPane {
     const t = e.target as HTMLElement;
     if (t.tagName === 'TEXTAREA') return;
     e.preventDefault();
+    if (t.dataset.dot) {
+      this.picked = new Set([t.dataset.dot]);
+      this.app.select([]);
+      this.render();
+      return void showMenu([{ label: 'Delete Dot', key: 'Del', action: () => this.deleteSelected() }], e.clientX, e.clientY);
+    }
     const boxEl = t.closest<HTMLElement>('[data-box]'), noteEl = t.closest<HTMLElement>('[data-note]');
     const box = boxEl && t.dataset.part ? this.boxes.find((b) => b.id === boxEl.dataset.box) : null;
     const note = noteEl ? this.notes.find((n) => n.id === noteEl.dataset.note) : null;
@@ -731,29 +881,26 @@ export class NetworkPane {
     } else this.openTabMenu();
   }
 
+  /** Middle-click info window: flags, cook stats, inputs and a summary of every output. */
   private showInfo_(n: Node, e: PointerEvent): void {
     this.info?.remove();
-    const out = n.out?.[0];
     const lines = [`<b>${esc(n.name)}</b> <span class="muted">${esc(n.def.label)} (${esc(n.type)})</span>`, `<span class="muted">${esc(n.path())}</span>`];
     if (n.comment) lines.push(`<i>${esc(n.comment)}</i>`);
     if (n.error) lines.push(`<span class="err">Error: ${esc(n.error)}</span>`);
     if (n.warning) lines.push(`<span class="warn">Warning: ${esc(n.warning)}</span>`);
-    lines.push(`Cook: ${n.cookMs.toFixed(2)} ms · ${n.cookCount} cooks${n.timeDep ? ' · time dependent' : ''}`);
-    if (out instanceof Geometry) {
-      lines.push(`${out.numPoints.toLocaleString()} points · ${out.prims.length.toLocaleString()} primitives${out.volumes.length ? ` · ${out.volumes.length} volumes` : ''}`);
-      const attrs = (set: Record<string, any>) =>
-        Object.entries(set).filter(([k]) => !k.startsWith('group:')).map(([k, a]) => `${esc(k)}<span class="muted">${a.type === 'string' ? ' (s)' : a.size > 1 ? `[${a.size}]` : ''}</span>`).join(', ');
-      lines.push(`Point attributes: ${attrs(out.points) || '–'}`);
-      lines.push(`Primitive attributes: ${attrs(out.primAttribs) || '–'}`);
-      const groups = [...out.groupNames('point').map((g) => g + ' (pt)'), ...out.groupNames('prim').map((g) => g + ' (prim)')];
-      if (groups.length) lines.push(`Groups: ${esc(groups.join(', '))}`);
-      if (Object.keys(out.detail).length) lines.push(`Detail: ${esc(Object.keys(out.detail).join(', '))}`);
-      const b = out.bbox();
-      if (out.numPoints) lines.push(`Bounds: ${b.min.toArray().map((v) => v.toFixed(2)).join(', ')} → ${b.max.toArray().map((v) => v.toFixed(2)).join(', ')}`);
-    }
+    const flags = (['display', 'bypass', 'lock', 'template'] as const).filter((f) => n.flags[f]);
+    lines.push(`Cook: <b>${n.cookMs.toFixed(2)} ms</b> · ${n.cookCount} cook${n.cookCount === 1 ? '' : 's'}${n.timeDep ? ' · time dependent' : ''}${flags.length ? ` · <span class="muted">flags:</span> ${flags.join(', ')}` : ''}`);
+    const ins = n.inputs.map((_, i) => { const c = n.inputConn(i); return c ? `${esc(inLabel(n, i))} ← ${esc(c.node.name)}` : ''; }).filter(Boolean);
+    if (ins.length) lines.push(`Inputs: ${ins.join(' · ')}`);
+    // objects summarize their displayed SOP; other nodes their outputs
+    const outs: unknown[] = n.context === 'obj' ? (n.net?.context === 'sop' ? [n.net.displayNode()?.out?.[0]] : []) : n.out ?? [];
+    outs.forEach((v, i) => {
+      if (outs.length > 1) lines.push(`<b>${esc(outLabel(n, i))}</b>`);
+      lines.push(...outputSummary(v));
+    });
     this.info = h('div', { className: 'nw-info', innerHTML: lines.join('<br>') });
     document.body.append(this.info);
-    this.info.style.left = Math.min(e.clientX + 12, innerWidth - 390) + 'px';
+    this.info.style.left = Math.min(e.clientX + 12, innerWidth - 440) + 'px';
     this.info.style.top = Math.max(4, Math.min(e.clientY + 12, innerHeight - this.info.offsetHeight - 8)) + 'px';
     drag(() => {}, () => { this.info?.remove(); this.info = null; });
   }
@@ -783,7 +930,8 @@ export class NetworkPane {
       '-',
       { label: 'Rename…', action: async () => { const r = await formDialog('Rename Node', [{ name: 'name', label: 'Name', value: n.name }]); if (r) { n.name = this.net.uniqueName(r.name.trim() || n.name); sc.touch(); app.changed(); } } },
       { label: 'Comment…', action: async () => { const r = await formDialog('Node Comment', [{ name: 'c', label: 'Comment', value: n.comment ?? '', type: 'textarea' }]); if (r) { n.comment = r.c || undefined; app.changed(); } } },
-      { label: 'Set Color', key: 'Z', submenu: () => this.colorItems((c) => this.setColor(c)) },
+      { label: 'Set Color', key: 'C', submenu: () => this.colorItems((c) => this.setColor(c)) },
+      { label: 'Set Shape', key: 'Z', submenu: () => NODE_SHAPES.map(([s, label]) => ({ label, checked: nodeShape(sc, n) === s, action: () => this.setShape(s) })) },
       { label: 'Copy Path', action: () => { void navigator.clipboard?.writeText(n.path()); app.status(`Copied ${n.path()}`); } },
       '-',
       { label: 'Copy', key: 'Ctrl+C', action: () => this.copy() },
@@ -827,7 +975,10 @@ export class NetworkPane {
     ];
   }
 
-  /** Houdini-style Tab menu: categories as submenus; typing filters a flat list; Enter creates. */
+  /**
+   * Houdini-style Tab menu: pinned favorites and recent nodes, then the categories as submenus. Typing fuzzy-searches
+   * labels and type names; Enter creates; the star pins a type to the favorites.
+   */
   openTabMenu(): void {
     this.closeTabMenu();
     const ctx = this.net.context, at = { ...this.mouse }, r = this.el.getBoundingClientRect();
@@ -845,63 +996,79 @@ export class NetworkPane {
     menu.style.top = Math.max(4, Math.min(at.y, r.height - 400)) + 'px';
     this.el.append(menu);
     this.menu = menu;
-    let flat: NodeDef[] = [], active = -1, inSub = false, subIdx = 0;
-    const row = (d: NodeDef, i: number, on: boolean, hint = '') =>
-      `<div class="it${on ? ' on' : ''}" role="option" data-i="${i}"><span class="ico">${iconSvg(d.icon, d.label)}</span><span class="lb">${esc(d.label)}</span>${hint ? `<span class="k">${esc(hint)}</span>` : ''}</div>`;
+    type Row = { d?: NodeDef; cat?: string; group: string };
+    let rows: Row[] = [], active = -1, inSub = false, subIdx = 0;
+    const keyOf = (d: NodeDef) => defKey(d.context, d.type);
+    const here = (keys: string[]) => keys.map((k) => registry.get(k)).filter((d): d is NodeDef => !!d && d.context === ctx && !d.hidden);
+    const build = (): Row[] => {
+      const q = input.value.trim();
+      if (q) return fuzzyRank(q, defs, (d) => [d.label, d.type]).map((d) => ({ d, group: '' }));
+      const fav = here(favorites()), rec = here(prefs(RECENT)).filter((d) => !fav.includes(d)).slice(0, 5);
+      const all = fav.length + rec.length ? 'All' : '';
+      return [...fav.map((d) => ({ d, group: '★ Favorites' })), ...rec.map((d) => ({ d, group: 'Recent' })), ...catNames.map((cat) => ({ cat, group: all }))];
+    };
+    const row = (d: NodeDef, i: number, on: boolean, hint: string, favs: Set<string>) => {
+      const k = keyOf(d), pinned = favs.has(k);
+      return `<div class="it${on ? ' on' : ''}" role="option" data-i="${i}"><span class="ico">${iconSvg(d.icon, d.label)}</span><span class="lb">${esc(d.label)}</span>` +
+        `${hint ? `<span class="k">${esc(hint)}</span>` : ''}<span class="pin${pinned ? ' on' : ''}" data-pin="${esc(k)}" title="${pinned ? 'Unpin' : 'Pin to favorites'}">${pinned ? '★' : '☆'}</span></div>`;
+    };
     const draw = () => {
-      const q = input.value.trim().toLowerCase();
-      if (q) {
-        // rank: label prefix, then any word prefix, then type/substring match (3+ chars)
-        const rank = (d: NodeDef) => {
-          const l = d.label.toLowerCase();
-          return l.startsWith(q) ? 0 : l.split(/[\s\-_]+/).some((w) => w.startsWith(q)) || d.type.startsWith(q) ? 1 : q.length > 2 && (l.includes(q) || d.type.includes(q)) ? 2 : 3;
-        };
-        flat = defs.filter((d) => rank(d) < 3).sort((a, b) => rank(a) - rank(b) || a.label.localeCompare(b.label));
-        active = Math.max(0, Math.min(active, flat.length - 1));
-        list.innerHTML = flat.map((d, i) => row(d, i, i === active, catOf(d))).join('') || '<div class="none">No matching nodes</div>';
-      } else {
-        active = Math.min(active, catNames.length - 1);
-        list.innerHTML = catNames.map((c, i) => `<div class="it cat${i === active ? ' on' : ''}" role="option" data-i="${i}"><span class="lb">${esc(c)}</span><span class="k">▸</span></div>`).join('');
-      }
-      list.querySelector('.on')?.scrollIntoView({ block: 'nearest' });
-      const rowEl = list.children[active] as HTMLElement | undefined;
-      if (q || active < 0 || !rowEl) return void (sub.style.display = 'none');
-      sub.innerHTML = cats.get(catNames[active])!.map((d, i) => row(d, i, inSub && i === subIdx)).join('');
+      rows = build();
+      const q = !!input.value.trim(), favs = new Set(favorites());
+      active = Math.min(active, rows.length - 1);
+      let html = '', group = '';
+      rows.forEach((rw, i) => {
+        if (rw.group && rw.group !== group) html += `<div class="hd">${esc(rw.group)}</div>`;
+        group = rw.group;
+        html += rw.d ? row(rw.d, i, i === active, q ? catOf(rw.d) : '', favs)
+          : `<div class="it cat${i === active ? ' on' : ''}" role="option" data-i="${i}"><span class="lb">${esc(rw.cat!)}</span><span class="k">▸</span></div>`;
+      });
+      list.innerHTML = html || '<div class="none">No matching nodes</div>';
+      const rowEl = list.querySelector<HTMLElement>(`.it[data-i="${active}"]`);
+      rowEl?.scrollIntoView({ block: 'nearest' });
+      const cat = rows[active]?.cat;
+      if (!cat || !rowEl) return void (sub.style.display = 'none');
+      sub.innerHTML = cats.get(cat)!.map((d, i) => row(d, i, inSub && i === subIdx, '', favs)).join('');
       sub.style.display = 'block';
-      sub.style.top = Math.max(0, list.offsetTop + rowEl.offsetTop - list.scrollTop - 4) + 'px';
+      sub.style.top = Math.max(0, rowEl.offsetTop - list.scrollTop - 4) + 'px';
       sub.querySelector('.on')?.scrollIntoView({ block: 'nearest' });
     };
     const create = (d?: NodeDef) => d && this.createNode(d, at);
+    const pin = (t: HTMLElement) => {
+      const k = t.closest<HTMLElement>('[data-pin]')?.dataset.pin;
+      if (k) { toggleFavorite(k); draw(); input.focus(); }
+      return !!k;
+    };
     input.addEventListener('input', () => { active = input.value.trim() ? 0 : -1; inSub = false; draw(); });
     input.addEventListener('keydown', (e) => {
       e.stopPropagation();
-      const q = !!input.value.trim(), n = q ? flat.length : catNames.length;
+      const n = rows.length, cat = rows[active]?.cat;
       if (e.key === 'Escape' || e.key === 'Tab') { e.preventDefault(); this.closeTabMenu(); }
       else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
         const dl = e.key === 'ArrowDown' ? 1 : -1;
-        if (inSub) { const len = cats.get(catNames[active])!.length; subIdx = (subIdx + dl + len) % len; }
+        if (inSub && cat) { const len = cats.get(cat)!.length; subIdx = (subIdx + dl + len) % len; }
         else if (n) active = active < 0 ? (dl > 0 ? 0 : n - 1) : (active + dl + n) % n;
         draw();
-      } else if (e.key === 'ArrowRight' && !q && active >= 0) { e.preventDefault(); inSub = true; subIdx = 0; draw(); }
+      } else if (e.key === 'ArrowRight' && cat) { e.preventDefault(); inSub = true; subIdx = 0; draw(); }
       else if (e.key === 'ArrowLeft' && inSub) { e.preventDefault(); inSub = false; draw(); }
       else if (e.key === 'Enter') {
         e.preventDefault();
-        if (q) create(flat[active]);
-        else if (inSub) create(cats.get(catNames[active])![subIdx]);
-        else if (active >= 0) { inSub = true; subIdx = 0; draw(); }
+        if (inSub && cat) create(cats.get(cat)![subIdx]);
+        else if (cat) { inSub = true; subIdx = 0; draw(); }
+        else create(rows[active]?.d);
       }
     });
     list.addEventListener('pointermove', (e) => {
       const i = (e.target as HTMLElement).closest<HTMLElement>('.it')?.dataset.i;
-      if (i === undefined || input.value.trim() || (+i === active && !inSub)) return;
+      if (i === undefined || (+i === active && !inSub)) return;
       active = +i;
       inSub = false;
       draw();
     });
     list.addEventListener('click', (e) => {
-      const i = (e.target as HTMLElement).closest<HTMLElement>('.it')?.dataset.i;
-      if (i !== undefined && input.value.trim()) create(flat[+i]);
+      const t = e.target as HTMLElement, d = rows[+(t.closest<HTMLElement>('.it')?.dataset.i ?? -1)]?.d;
+      if (!pin(t) && d) return void create(d);
       input.focus();
     });
     sub.addEventListener('pointermove', (e) => {
@@ -909,8 +1076,8 @@ export class NetworkPane {
       if (i !== undefined && (!inSub || +i !== subIdx)) { inSub = true; subIdx = +i; draw(); }
     });
     sub.addEventListener('click', (e) => {
-      const i = (e.target as HTMLElement).closest<HTMLElement>('.it')?.dataset.i;
-      if (i !== undefined) create(cats.get(catNames[active])![+i]);
+      const t = e.target as HTMLElement, i = t.closest<HTMLElement>('.it')?.dataset.i, cat = rows[active]?.cat;
+      if (!pin(t) && i !== undefined && cat) create(cats.get(cat)![+i]);
     });
     draw();
     input.focus();
@@ -937,6 +1104,7 @@ export class NetworkPane {
         if (this.net.context !== 'obj') this.net.setDisplay(n);
       }
       this.updateMembership([n]);
+      pushRecent(defKey(def.context, def.type));
       this.app.select([n]);
       this.app.changed();
     } catch (e) {
@@ -974,7 +1142,9 @@ export class NetworkPane {
     this.applyView();
     this.ctxLabel.textContent = CONTEXT_INFO[net.context].label.toUpperCase();
     this.toggles.info.classList.toggle('on', this.showInfo);
+    this.toggles.cook.classList.toggle('on', this.showCook);
     this.toggles.mini.classList.toggle('on', this.showMini);
+    if (this.showCook) this.cookMax = Math.max(1e-3, ...net.list().map((n) => n.cookMs));
     const hidden = this.hiddenMap();
     this.renderExtras(hidden);
     const sel = new Set(this.app.selection), seen = new Set<string>();
@@ -1016,6 +1186,8 @@ export class NetworkPane {
     if (n.error) cls.push('err');
     if (this.found.has(n)) cls.push('found');
     if (hidden) cls.push('nw-hidden');
+    const shape = vop ? 'rect' : nodeShape(this.app.scene, n);
+    if (shape !== 'rect') cls.push('shaped', 'sh-' + shape);
     const flag = (f: keyof Flags, title: string) => `<i class="nw-flag f-${f}${n.flags[f] ? ' on' : ''}" data-flag="${f}" title="${title}"></i>`;
     const left = ctx === 'root' || ctx === 'obj' ? '<i class="nw-pad"></i>' : flag('bypass', 'Bypass (Q)') + (vop ? '' : flag('lock', 'Lock'));
     const right = ctx === 'root' ? '<i class="nw-pad"></i>' : (ctx === 'obj' || vop ? '' : flag('template', 'Template')) + flag('display', ctx === 'obj' ? 'Display' : 'Display / Render (R)');
@@ -1025,7 +1197,12 @@ export class NetworkPane {
     if (this.showInfo) {
       const g = ctx === 'obj' ? n.net?.displayNode()?.out?.[0] : n.out?.[0];
       if (g instanceof Geometry) subs.push(`${g.numPoints.toLocaleString()} pts · ${g.prims.length.toLocaleString()} prims`);
-      if (ctx !== 'obj' && ctx !== 'root') subs.push(`${n.cookMs.toFixed(1)} ms`);
+      if (ctx !== 'obj' && ctx !== 'root' && !this.showCook) subs.push(`${n.cookMs.toFixed(1)} ms`);
+    }
+    if (this.showCook && ctx !== 'root') {
+      // cook time overlay: green → red relative to the slowest node in this network
+      const f = Math.min(1, n.cookMs / this.cookMax);
+      subs.push(`<span class="nw-cook" style="--f:${f.toFixed(3)};--hue:${Math.round(120 * (1 - f))}"><i></i>${n.cookMs.toFixed(n.cookMs < 10 ? 2 : 1)} ms</span>`);
     }
     const sub = subs.length ? `<span class="nw-sub">${subs.join('<br>')}</span>` : '';
     let html: string;
@@ -1036,11 +1213,15 @@ export class NetworkPane {
         html += `<div class="nw-vrow"><span>${r < ins ? esc(inLabel(n, r)) : ''}</span><span>${r < outs ? esc(outLabel(n, r)) : ''}</span></div>`;
       html += `</div>${sub ? `<div class="nw-label below">${sub}</div>` : ''}`;
     } else {
-      html = `<div class="nw-body">${left}<span class="nw-mid">${ico}<span class="nw-type">${esc(def.label)}</span></span>${right}</div>` +
-        `<div class="nw-label"><span class="nw-name">${esc(n.name)}</span>${sub}</div>`;
+      const body = `<div class="nw-body">${left}<span class="nw-mid">${ico}<span class="nw-type">${esc(def.label)}</span></span>${right}</div>`;
+      // shaped bodies are clipped, so their outline is a drop-shadow on this wrapper
+      html = (shape === 'rect' ? body : `<div class="nw-sw">${body}</div>`) + `<div class="nw-label"><span class="nw-name">${esc(n.name)}</span>${sub}</div>`;
     }
-    const badge = (name: string, title: string) => `<span class="nw-badge" title="${esc(title)}">${iconSvg(name)}</span>`;
-    const badges = (n.error ? badge('badge-error', n.error) : n.warning ? badge('badge-warn', n.warning) : '') + (n.timeDep ? badge('badge-time', 'Time dependent') : '');
+    const badge = (svg: string, title: string) => `<span class="nw-badge" title="${esc(title)}">${svg}</span>`;
+    let badges = n.error ? badge(iconSvg('badge-error'), n.error) : n.warning ? badge(iconSvg('badge-warn'), n.warning) : '';
+    if (n.timeDep) badges += badge(iconSvg('badge-time'), 'Time dependent');
+    if (n.flags.lock) badges += badge(LOCK_BADGE, 'Locked: output frozen and saved with the scene');
+    if (n.flags.bypass) badges += badge(BYPASS_BADGE, 'Bypassed: passes its first input through');
     if (badges) html += `<div class="nw-badges">${badges}</div>`;
     for (let i = 0; i < slotCount(n); i++) {
       const p = inPos(n, i), c = n.inputs[i] ? ' on' : '';
@@ -1063,13 +1244,18 @@ export class NetworkPane {
         if (!c || c.node.parent !== net) continue;
         const hb = hidden.get(n.id), hs = hidden.get(c.node.id);
         if (hb && hb === hs) continue;
-        const w: Wire = { src: c.node, out: c.out, dst: n, idx: i, a: hs ? boxPt(hs, false) : outPos(c.node, c.out), ah: !hs && isVop(c.node), b: hb ? boxPt(hb, true) : inPos(n, i), bh: !hb && isVop(n) };
+        const w: Wire = {
+          src: c.node, out: c.out, dst: n, idx: i, a: hs ? boxPt(hs, false) : outPos(c.node, c.out), ah: !hs && isVop(c.node), b: hb ? boxPt(hb, true) : inPos(n, i), bh: !hb && isVop(n),
+          dots: hb || hs ? [] : wireDots(this.app.scene, n, i),
+        };
         const cls = (sel.has(n) || sel.has(c.node) ? 'hl ' : '') + (n.flags.bypass || c.node.flags.bypass ? 'byp ' : '') + (this.insert && this.insert.dst === n && this.insert.idx === i ? 'ins' : '');
-        html += `<path class="${cls}" d="${pathD(w.a, w.ah, w.b, w.bh)}"/>`;
+        html += `<path class="${cls}" d="${wireD(w)}"/>`;
         wires.push(w);
       }
     this.svg.innerHTML = html;
     this.wires = wires;
+    this.dotLayer.innerHTML = wires.flatMap((w) => w.dots.map((d) =>
+      `<i class="nw-dot${this.picked.has(d.id) ? ' picked' : ''}" data-dot="${esc(d.id)}" title="Dot: drag to route the wire, Delete removes it" style="left:${d.x}px;top:${d.y}px"></i>`)).join('');
   }
 
   private renderOverlay(): void {
@@ -1163,15 +1349,23 @@ export class NetworkPane {
     const key = parts.map((n) => n.id + n.name).join('/');
     if (key === this.crumbKey) return;
     this.crumbKey = key;
+    // each › opens the networks inside the level to its left (Houdini's path bar jump menus)
+    const sep = (path: string) => h('span', { className: 'nw-sep', title: 'Jump to a network inside', onclick: (e: MouseEvent) => this.jumpMenu(path, e) }, '›');
     this.crumbs.replaceChildren(
       h('button', { className: 'nw-up', title: 'Up (U)', 'aria-label': 'Up one level', onclick: () => this.app.up() }, '⮤'),
-      h('span', { className: 'nw-crumb', onclick: () => this.app.setCwd(this.app.scene.root.net!) }, '/'),
+      h('span', { className: 'nw-crumb', onclick: () => this.goTo('/') }, '/'),
       ...parts.flatMap((n, i) => [
-        ...(i ? [h('span', { className: 'nw-sep' }, '›')] : []),
+        sep(i ? parts[i - 1].path() : '/'),
         h('span', { className: 'nw-crumb' + (i === parts.length - 1 ? ' last' : ''), onclick: () => this.goTo(n.path()) },
           h('span', { className: 'ico', innerHTML: iconSvg(nodeIcon(n), n.name) }), n.name),
       ]),
+      sep(parts.at(-1)?.path() ?? '/'),
     );
+  }
+
+  private jumpMenu(path: string, e: MouseEvent): void {
+    const kids = this.app.scene.node(path)?.net?.list().filter((c) => c.net) ?? [];
+    showMenu(kids.length ? kids.map((c) => ({ label: c.name, checked: c.net === this.net, action: () => this.goTo(c.path()) })) : [{ label: 'No networks inside', disabled: true }], e.clientX - 6, e.clientY + 10);
   }
 }
 

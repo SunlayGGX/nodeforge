@@ -12,7 +12,7 @@ npm test                                 # all tests
 node scripts/shot.mjs <url> <out.png> [steps…]   # headless Edge screenshot + console errors
 ```
 
-`shot.mjs` steps: `wait:ms`, `key:Tab`, `type:text`, `click:x,y`, `dblclick:x,y`, `eval:<js>` (prints the result), `size:WxH`. The page exposes `window.nf = { app, layout }`. Use `?example=<name>` to load an example scene (see `src/core/examples.ts`). Example:
+`shot.mjs` steps: `wait:ms`, `key:Tab`, `type:text`, `click:x,y`, `dblclick:x,y`, `eval:<js>` (prints the result), `size:WxH`. The page exposes `window.nf = { app, layout, prefs }`. Use `?example=<name>` to load an example scene (see `src/core/examples.ts`). Example:
 
 ```bash
 node scripts/shot.mjs "http://localhost:5179/?example=Particle%20fountain" out.png "eval:nf.app.dive(nf.app.scene.node('/obj/fountain'))" "eval:nf.layout.openTab('spreadsheet')" wait:500
@@ -85,6 +85,18 @@ defineSop({
 - UI modules of the feature packs live in `src/ui/ext/<pack>.ts`, imported from `src/ui/panes/extra.ts`.
 - Helpers in `dom.ts`: `h(tag, props, ...kids)`, `drag`, `download`, `pickFile`, `isTyping`.
 - Styles live in `src/style.css` (lead-owned). Put pane-specific CSS in your own file and import it from your TS (`import './my-pane.css'`); Vite handles it. Use the existing CSS variables (`--bg2`, `--field`, `--accent`, `--sel` …) to match the dark theme.
+
+## Extension points
+
+| Where | What |
+|---|---|
+| `src/core/fileio.ts` | `geometryReaders` (picked by sniffing the content: file parms hold the file itself, text or a base64 data URL) used by the File SOP; `geometryWriters` (picked by output extension) used by ROP Geometry Output. `fileBytes`, `readGeometryFile`, `writeGeometryFile`. |
+| `src/core/scene.ts` | `exprExtensions` (expression functions), `exprLanguages` + `node.exprLang` (per-node expression language; `python` is registered by src/python), `volumeCodecs` (custom volume serialization; sparse VDBs use it), `scene.extras` (plain-JSON scene data for features). Every declared SOP input is passed to `cook`: unconnected ones as an empty Geometry that is stable per node and slot. |
+| `src/core/parms.ts` | `P.multi(name, label, template, opts)` multiparm blocks: instance parms use `#` (`r#` → `r1`, `r2` …) and cook code gets `p[name]` as an array of objects. |
+| `src/ui/viewport_hooks.ts` | `geometry`, `material`, `world` (stage-style world objects), `pointer` (viewer states: return `{ move, up }` to take a left-button drag; used by the rig animate state), `camera`, `app`. |
+| `src/ui/panes/renderview.ts` | `renderViewHooks.show(renderScene, opts)` shows any `RenderScene` in the Render View. |
+| `src/app.ts` | `prefs.get / set / onChange / reset` (user preferences), `app.progress(label, fraction)` (status bar progress; `null` clears). The page exposes `window.nf = { app, layout, prefs }`. |
+| `src/python/*` | Pyodide (CPython in WebAssembly) loaded on first use; `vite.config.ts` serves `node_modules/pyodide` at `pyodide/` in dev and copies it into builds. Node tests load it from `node_modules`. |
 
 ## Rules for feature work
 

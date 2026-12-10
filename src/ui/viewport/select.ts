@@ -70,11 +70,13 @@ export function pickComponents(pd: PickData, world: THREE.Matrix4, cam: THREE.Ca
   const face = facing(pd, world, cam);
   if (mode === 'prims') {
     if (r.click) {
-      if (!pd.mesh) return [];
       const ray = new THREE.Raycaster();
       ray.setFromCamera(new THREE.Vector2((r.x0 / w) * 2 - 1, 1 - (r.y0 / h) * 2), cam);
-      const hit = ray.intersectObject(pd.mesh, false)[0];
-      return hit?.faceIndex != null ? [pd.triPrim[hit.faceIndex]] : [];
+      const hit = ray.intersectObjects([pd.mesh, ...pd.inst.map((i) => i.mesh)].filter((m) => !!m), false)[0];
+      if (!hit) return [];
+      if (hit.object === pd.mesh) return hit.faceIndex != null ? [pd.triPrim[hit.faceIndex]] : [];
+      const ip = pd.inst.find((i) => i.mesh === hit.object); // a packed prim drawn as an instance
+      return ip && hit.instanceId != null ? [ip.prims[hit.instanceId]] : [];
     }
     const s = project(pd.cen, world, cam, w, h), out: number[] = [];
     for (let i = 0; i < face.length; i++) if (face[i] && inside(r, s[i * 2], s[i * 2 + 1])) out.push(i);
@@ -142,10 +144,42 @@ export function buildHighlight(pd: PickData, prims: { pts: number[] }[], mode: C
       const n = pts.length, segs = pd.closed[pi] ? n : n - 1;
       for (let k = 0; k < segs; k++) xyz(pts[k], lines), xyz(pts[(k + 1) % n], lines);
     }
-    if (tri.length)
-      out.push(new THREE.Mesh(geo(tri), new THREE.MeshBasicMaterial({ color: 0xffa726, transparent: true, opacity: 0.45, side: THREE.DoubleSide, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 })));
+    const fill = () => new THREE.MeshBasicMaterial({ color: 0xffa726, transparent: true, opacity: 0.45, side: THREE.DoubleSide, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
+    if (tri.length) out.push(new THREE.Mesh(geo(tri), fill()));
     out.push(new THREE.LineSegments(geo(lines), lineMat()));
+    // selected packed prims: their instances again, tinted
+    for (const ip of pd.inst) {
+      const sel: number[] = [];
+      ip.prims.forEach((pi, i) => ids.has(pi) && sel.push(i));
+      if (!ip.geo || !sel.length) continue;
+      const im = new THREE.InstancedMesh(ip.geo, fill(), sel.length);
+      sel.forEach((i, k) => im.instanceMatrix.array.set(ip.mats.subarray(i * 16, i * 16 + 16), k * 16));
+      im.userData.shared = true; // the payload geometry belongs to the build cache
+      out.push(im);
+    }
   }
   for (const o of out) o.renderOrder = 5;
   return out;
+}
+
+/** World bounds of a component selection; selected packed prims count with their whole instance. */
+export function selectionBounds(pd: PickData, prims: { pts: number[] }[], mode: CompMode, ids: Set<number>, world: THREE.Matrix4, box: THREE.Box3): THREE.Box3 {
+  const v = new THREE.Vector3(), m = new THREE.Matrix4(), b = new THREE.Box3();
+  for (const i of selectionPoints(prims, mode, ids)) box.expandByPoint(v.fromArray(pd.P, i * 3).applyMatrix4(world));
+  if (mode === 'prims')
+    for (const ip of pd.inst) ip.prims.forEach((pi, i) => ids.has(pi) && !ip.box.isEmpty() && box.union(b.copy(ip.box).applyMatrix4(m.fromArray(ip.mats, i * 16).premultiply(world))));
+  return box;
+}
+
+/** The point of P (object space) whose projection is nearest to view pixel (x, y), within maxPx; -1 when none. */
+export function nearestPoint(P: Float32Array, world: THREE.Matrix4, cam: THREE.Camera, w: number, h: number, x: number, y: number, maxPx: number): number {
+  const e = new THREE.Matrix4().multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse).multiply(world).elements;
+  let best = -1, bd = maxPx * maxPx;
+  for (let i = 0; i < P.length; i += 3) {
+    const px = P[i], py = P[i + 1], pz = P[i + 2], cw = e[3] * px + e[7] * py + e[11] * pz + e[15];
+    if (cw <= 1e-6) continue;
+    const sx = ((e[0] * px + e[4] * py + e[8] * pz + e[12]) / cw + 1) * 0.5 * w - x, sy = (1 - (e[1] * px + e[5] * py + e[9] * pz + e[13]) / cw) * 0.5 * h - y;
+    if (sx * sx + sy * sy < bd) (bd = sx * sx + sy * sy), (best = i / 3);
+  }
+  return best;
 }

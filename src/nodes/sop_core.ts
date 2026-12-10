@@ -451,12 +451,17 @@ defineSop({
 
 defineSop({
   type: 'color', label: 'Color', category: 'Attribute', inputs: 1, minInputs: 1, icon: 'color',
-  parms: [P.group(), P.menu('class', 'Class', CLS, { menuLabels: CLS_LABELS }), P.menu('colortype', 'Color Type', ['constant', 'random', 'ramp'], { menuLabels: ['Constant', 'Random', 'Ramp from Attribute'] }), P.color('color', 'Color', [1, 1, 1], { hideWhen: (p) => p.colortype !== 'constant' }), P.int('seed', 'Seed', 0, { hideWhen: (p) => p.colortype !== 'random' }), P.string('rampattribute', 'Attribute', 'P', { hideWhen: (p) => p.colortype !== 'ramp' }), P.int('rampcomponent', 'Component', 1, { hideWhen: (p) => p.colortype !== 'ramp' }), P.vec2('range', 'Range', [0, 1], { hideWhen: (p) => p.colortype !== 'ramp' }), P.ramp('ramp', 'Color Ramp', true, { hideWhen: (p) => p.colortype !== 'ramp' })],
-  help: 'Sets Cd: constant, random per element, or a color ramp over an attribute.',
+  parms: [P.group(), P.menu('class', 'Class', ['point', 'vertex', 'prim'], { menuLabels: ['Points', 'Vertices', 'Primitives'] }), P.menu('colortype', 'Color Type', ['constant', 'random', 'ramp'], { menuLabels: ['Constant', 'Random', 'Ramp from Attribute'] }), P.color('color', 'Color', [1, 1, 1], { hideWhen: (p) => p.colortype !== 'constant' }), P.int('seed', 'Seed', 0, { hideWhen: (p) => p.colortype !== 'random' }), P.string('rampattribute', 'Attribute', 'P', { hideWhen: (p) => p.colortype !== 'ramp' }), P.int('rampcomponent', 'Component', 1, { hideWhen: (p) => p.colortype !== 'ramp' }), P.vec2('range', 'Range', [0, 1], { hideWhen: (p) => p.colortype !== 'ramp' }), P.ramp('ramp', 'Color Ramp', true, { hideWhen: (p) => p.colortype !== 'ramp' })],
+  help: 'Sets Cd on points, vertices or primitives: constant, random per element, or a color ramp over an attribute.',
   cook([src], p, ctx) {
     const g = src.clone(), cls = p.class, a = g.addAttrib(cls, 'Cd', 3, [1, 1, 1]);
     const mask = groupMask(g, cls, p.group, ctx.frame, ctx.time);
-    const ra = g.attribs(cls)[p.rampattribute];
+    // a vertex color ramp may read a point attribute (e.g. P) through each vertex's point
+    let ra = g.attribs(cls)[p.rampattribute], elem = (i: number) => i;
+    if (!ra && cls === 'vertex' && g.points[p.rampattribute]) {
+      const ptOf = g.prims.flatMap((pr) => pr.pts);
+      (ra = g.points[p.rampattribute]), (elem = (i) => ptOf[i]);
+    }
     const evalR = (t: number) => evalRampColor(p.ramp, t);
     for (let i = 0; i < g.count(cls); i++) {
       if (!mask[i]) continue;
@@ -464,7 +469,7 @@ defineSop({
       if (p.colortype === 'random') c = [0, 1, 2].map((k) => rand(i * 3.17 + k * 101.3 + p.seed * 7.7));
       else if (p.colortype === 'ramp') {
         const k = Math.min(ra?.size ?? 1, Math.max(0, p.rampcomponent)) % (ra?.size ?? 1);
-        const v = ra ? +ra.data[i * ra.size + k] : 0;
+        const v = ra ? +ra.data[elem(i) * ra.size + k] : 0;
         c = evalR((v - p.range[0]) / (p.range[1] - p.range[0] || 1));
       } else c = p.color;
       for (let k = 0; k < 3; k++) a.data[i * 3 + k] = c[k];
@@ -784,14 +789,14 @@ defineSop({
 
 defineSop({
   type: 'object_merge', label: 'Object Merge', category: 'Import', inputs: 0, icon: 'objmerge',
-  parms: [P.path('objpath1', 'Object 1', ''), P.path('objpath2', 'Object 2', ''), P.path('objpath3', 'Object 3', ''), P.menu('xformtype', 'Transform', ['none', 'object'], { menuLabels: ['None', 'Into This Object'] })],
+  parms: [P.multi('numobj', 'Number of Objects', [P.path('objpath#', 'Object #', '')], { default: 1 }), P.menu('xformtype', 'Transform', ['none', 'object'], { menuLabels: ['None', 'Into This Object'] })],
   noCache: true,
   help: 'Fetches geometry from other objects or SOP nodes by path (e.g. /obj/geo2 or /obj/geo2/OUT).',
   cook(_i, p, ctx) {
     const sc = ctx.scene, me = ctx.node;
     const myObj = objectOf(me);
     const parts: Geometry[] = [];
-    for (const path of [p.objpath1, p.objpath2, p.objpath3]) {
+    for (const { objpath: path } of p.numobj) {
       if (!path) continue;
       const n = sc.node(path, me);
       if (!n) throw new Error(`Object Merge: no node "${path}"`);

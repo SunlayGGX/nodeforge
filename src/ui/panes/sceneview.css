@@ -11,7 +11,8 @@
 .pane-sceneview .tb.on { background: #4b5d72; border-color: #1b1b1b; color: #fff; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08); }
 .pane-sceneview .tb:focus-visible { outline: 1px solid var(--accent); }
 
-.pane-sceneview .vp-toolbar { width: 34px; align-items: center; gap: 1px; padding: 5px 2px; background: #2c2c2c; }
+.pane-sceneview .vp-toolbar { width: 34px; align-items: center; gap: 1px; padding: 5px 2px; background: #2c2c2c; overflow-y: auto; scrollbar-width: none; }
+.pane-sceneview .vp-toolbar .tb { flex: none; }
 .pane-sceneview .vp-toolbar .tb { width: 28px; height: 26px; padding: 0; }
 .pane-sceneview .vp-toolbar .tb-sep { width: 22px; margin: 4px 0; background: #444; }
 .pane-sceneview .vp-tools { border-left: none; border-right: 1px solid var(--line); }
@@ -36,3 +37,11 @@
 .pane-sceneview .vp-info { left: 64px; bottom: 7px; }
 .vp-marquee { position: absolute; border: 1px dashed #ffd23a; background: rgba(255, 210, 58, 0.08); pointer-events: none; }
 .vp-progress { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); padding: 4px 12px; background: rgba(18, 18, 18, 0.88); border: 1px solid #5a5a5a; color: #fff; }
+
+/* Radial menu (C: display, X: snapping): items on a ring around the pointer */
+.vp-radial { position: fixed; inset: 0; z-index: 1000; }
+.vp-radial-ring { position: absolute; width: 0; height: 0; }
+.vp-radial-hub { position: absolute; left: -22px; top: -22px; width: 44px; height: 44px; border-radius: 50%; border: 2px solid rgba(255, 255, 255, 0.35); background: rgba(20, 20, 20, 0.55); }
+.vp-radial-item { position: absolute; transform: translate(-50%, -50%); white-space: nowrap; padding: 4px 11px; font-size: 12px; color: #e8e8e8; background: rgba(38, 38, 38, 0.94); border: 1px solid #5a5a5a; border-radius: 12px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45); }
+.vp-radial-item.on { border-color: #8aa8c8; color: #fff; }
+.vp-radial-item.hot, .vp-radial-item:hover, .vp-radial-item:focus-visible { background: #4b5d72; border-color: #9cc3ff; color: #fff; outline: none; }

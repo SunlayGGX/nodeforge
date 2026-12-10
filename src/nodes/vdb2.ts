@@ -1,9 +1,11 @@
-// More VDB-style operations on dense volumes: reshape SDF, combine, advect, analysis, slice and activate (bounds).
-// shortcut: grids are dense Float32 arrays, not sparse VDB trees, so memory follows the bounding box; switch to a
-// sparse tile structure if large narrow-band SDFs are needed.
+// More VDB-style operations: reshape SDF, combine, advect, analysis, slice and activate (bounds). Reshape, combine and
+// activate run the sparse algorithms (src/vol/levelset.ts) when a grid is a SparseVolume and keep the dense ones for
+// dense grids; advect, analysis and slice read sparse grids through their dense view (shortcut: dense results).
 import { Geometry, Volume } from '../core/geometry.ts';
 import { defineSop, evalRamp, P, type Ramp } from '../core/scene.ts';
 import { gridVolume, isSdf, likeVolume, meshToSdf, nameMatch, resampleTo, volumeToMesh, type V3 } from '../vol/grid.ts';
+import { asSparse, SparseVolume } from '../vol/sparse.ts';
+import { activateBox, combineSparse, offsetSdf, resampleSparse } from '../vol/levelset.ts';
 import { registerIcon } from '../ui/icons.ts';
 import { appendToObject, registerShelfTool } from '../ui/shelf_registry.ts';
 
@@ -34,11 +36,12 @@ const redistance = (v: Volume, band: number) => meshToSdf(volumeToMesh(v, 0, tru
 defineSop({
   type: 'vdbreshapesdf', label: 'VDB Reshape SDF', category: CAT, icon: 'vdbreshape', inputs: 1, minInputs: 1, inputLabels: ['SDF volumes'],
   parms: [GROUP(), P.menu('op', 'Operation', ['dilate', 'erode', 'open', 'close'], { menuLabels: ['Dilate', 'Erode', 'Open', 'Close'] }), P.float('offset', 'Offset', 0.1, { min: 0, help: 'World distance to grow or shrink by' })],
-  help: 'Grows (dilate) or shrinks (erode) distance volumes by an offset. Open (erode then dilate) removes thin parts and small bumps; Close (dilate then erode) fills small gaps and dents. Each step rebuilds the distance field from the surface, and growing pads the grid so the surface stays inside it.',
+  help: 'Grows (dilate) or shrinks (erode) distance volumes by an offset. Open (erode then dilate) removes thin parts and small bumps; Close (dilate then erode) fills small gaps and dents. Each step rebuilds the distance field from the surface, and growing pads the grid so the surface stays inside it. Sparse VDBs are offset over their narrow band (Eikonal re-distancing) and stay sparse.',
   cook([src], p) {
     const g = src.clone(), o = Math.max(0, p.offset), steps = { dilate: [o], erode: [-o], open: [-o, o], close: [o, -o] }[p.op as 'dilate'] ?? [o];
     g.volumes = g.volumes.map((v) => {
       if (!isSdf(v) || !pick(g, p.group).includes(v) || !o) return v;
+      if (v instanceof SparseVolume) return steps.reduce((sv, s) => offsetSdf(sv, s), v);
       const h = v.voxelSize[0], pad = Math.ceil(o / h) + 1, band = Math.ceil(o / h) + 2;
       if (steps.some((s) => s > 0)) v = regrid(v, [-pad, -pad, -pad], v.res.map((n) => n + 2 * pad) as V3);
       for (const s of steps) {
@@ -67,13 +70,18 @@ defineSop({
     P.menu('resample', 'Resample', ['btoa', 'atob', 'union'], { menuLabels: ['B to Match A', 'A to Match B', 'Union of Both Bounds (A voxel size)'] }),
     P.float('ascale', 'A Multiplier', 1), P.float('bscale', 'B Multiplier', 1),
   ],
-  help: 'Combines each selected A volume with the B volume of the same name (else the first selected B volume), voxel by voxel. When the grids differ, one is resampled (trilinear) onto the other, or both onto a grid covering both. SDF union/intersection/difference are min, max and max(A, -B) of the distances. Output is the first input with the combined volumes.',
+  help: 'Combines each selected A volume with the B volume of the same name (else the first selected B volume), voxel by voxel. When the grids differ, one is resampled (trilinear) onto the other, or both onto a grid covering both. SDF union/intersection/difference are min, max and max(A, -B) of the distances. When either grid is a sparse VDB the result is sparse: tiles are combined over the union of both trees (B resampled when the voxel sizes or origins differ). Output is the first input with the combined volumes.',
   cook([a, b], p) {
     const g = a.clone(), f = combineOp(p.op), bs = pick(b, p.bgroup);
     if (!bs.length) throw new Error('No B volumes');
     g.volumes = g.volumes.map((A) => {
       if (isComponent(A.name) || !nameMatch(A.name, p.agroup)) return A;
       const B = bs.find((v) => v.name === A.name) ?? bs[0];
+      if (A instanceof SparseVolume || B instanceof SparseVolume) {
+        // sparse grids are unbounded, so 'union' is B to A; 'atob' moves A onto B's lattice first
+        const sb = asSparse(B), sa = p.resample === 'atob' ? resampleSparse(asSparse(A), sb.vs, sb.origin) : asSparse(A);
+        return combineSparse(sa, sb, (a, b) => f(a * p.ascale, b * p.bscale), p.op.startsWith('sdf'), p.op === 'sdfintersect' || p.op === 'sdfdifference');
+      }
       const ref = p.resample === 'atob' ? B : p.resample === 'union'
         ? gridVolume(A.name, [0, 1, 2].map((i) => Math.min(A.min[i], B.min[i])), [0, 1, 2].map((i) => Math.max(A.max[i], B.max[i])), A.voxelSize[0], MAX_VOXELS) : A;
       const ad = resampleTo(A, ref), bd = resampleTo(B, ref), r = likeVolume(ref, A.name);
@@ -212,7 +220,7 @@ defineSop({
     P.vec3('size', 'Size', [2, 2, 2], { hideWhen: (p) => p.mode !== 'bounds' }), P.vec3('t', 'Center', [0, 0, 0], { hideWhen: (p) => p.mode !== 'bounds' }),
     P.float('padding', 'Padding', 0, { hideWhen: (p) => p.mode !== 'reference' }),
   ],
-  help: 'Changes the region a volume covers while keeping its voxel lattice: expand or crop by a number of voxels, or set the bounds explicitly or from the second input\'s bounding box. Existing values are kept; new voxels get the background value (outside for distance volumes). Flat axes (one voxel) are left alone.',
+  help: 'Changes the region a volume covers while keeping its voxel lattice: expand or crop by a number of voxels, or set the bounds explicitly or from the second input\'s bounding box. Existing values are kept; new voxels get the background value (outside for distance volumes). Flat axes (one voxel) are left alone. On sparse VDBs it changes the active voxels instead: Expand dilates (or with negative voxels erodes) them, the box modes activate every voxel inside the box.',
   cook([src, ref], p) {
     const g = src.clone();
     let lo: number[], hi: number[];
@@ -224,6 +232,8 @@ defineSop({
     } else (lo = p.t.map((c: number, a: number) => c - p.size[a] / 2)), (hi = p.t.map((c: number, a: number) => c + p.size[a] / 2));
     g.volumes = g.volumes.map((v) => {
       if (!nameMatch(v.name, p.group)) return v;
+      // sparse grids: grow or shrink the active voxels, or activate the box (values are kept)
+      if (v instanceof SparseVolume) return p.mode === 'expand' ? (p.voxels >= 0 ? v.clone().dilate(p.voxels) : v.clone().erode(-p.voxels)) : activateBox(v, lo, hi);
       const s = v.voxelSize, flat = (a: number) => v.res[a] === 1;
       if (p.mode === 'expand') return regrid(v, [0, 1, 2].map((a) => (flat(a) ? 0 : -p.voxels)), v.res.map((n, a) => (flat(a) ? n : n + 2 * p.voxels)) as V3);
       const i0 = [0, 1, 2].map((a) => (flat(a) ? 0 : Math.floor((lo[a] - v.min[a]) / s[a] + 1e-6)));

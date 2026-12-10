@@ -69,6 +69,16 @@ class TakeList {
     st.takes[st.active].overrides = ov;
   }
 
+  /** setParm that skips locked parameters (they throw) so a take switch never stops halfway. */
+  private skipped = 0;
+  private setSafe(n: Parameters<Scene['setParm']>[0], k: string, v: unknown): void {
+    try {
+      this.app.scene.setParm(n, k, v as never);
+    } catch {
+      this.skipped++;
+    }
+  }
+
   /** Puts back the captured values of everything the active take overrides. */
   private restoreBase(): void {
     const st = this.st, sc = this.app.scene;
@@ -78,7 +88,7 @@ class TakeList {
       if (!n) continue;
       for (const k of Object.keys(parms)) {
         const b = st.base[path] ?? {};
-        if (k in b) sc.setParm(n, k, structuredClone(b[k]));
+        if (k in b) this.setSafe(n, k, structuredClone(b[k]));
         else delete n.parms[k];
       }
     }
@@ -88,6 +98,7 @@ class TakeList {
   switchTo(i: number): void {
     const st = this.st, sc = this.app.scene;
     if (i === st.active) return;
+    this.skipped = 0;
     this.capture();
     this.restoreBase();
     st.active = i;
@@ -95,10 +106,11 @@ class TakeList {
     if (i >= 0)
       for (const [path, parms] of Object.entries(st.takes[i].overrides)) {
         const n = sc.node(path);
-        if (n) for (const [k, v] of Object.entries(parms)) sc.setParm(n, k, structuredClone(v));
+        if (n) for (const [k, v] of Object.entries(parms)) this.setSafe(n, k, structuredClone(v));
       }
     this.app.changed();
     this.app.status(i >= 0 ? `Take "${st.takes[i].name}" active — parameter edits are recorded in this take` : 'Main take active');
+    if (this.skipped) this.app.status(`${this.skipped} locked parameter(s) kept their values`, 'warn');
   }
 
   private newTake(): void {

@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import type { App } from '../app.ts';
 import type { Geometry, Volume } from '../core/geometry.ts';
 import { isSdf, sameGrid } from '../vol/grid.ts';
+import { SparseVolume } from '../vol/sparse.ts';
 import { hfLayers } from '../hf/hf.ts';
 import { viewportHooks, type DrawContext } from './viewport_hooks.ts';
 import { appendToObject, createSop, currentObject, registerShelfTool } from './shelf_registry.ts';
@@ -146,8 +147,21 @@ function volumeBox(ref: Volume, chans: (Volume | null)[], look: Look, sdf: boole
   return [mesh, edges];
 }
 
+/** Voxels of the dense preview of a sparse grid (about 160³). */
+const PREVIEW_CAP = 1 << 22;
+const previews = new WeakMap<Volume, Volume>();
+// shortcut: sparse grids draw through a capped, point-sampled dense copy of their active box (raymarched like dense
+// ones); draw surface nets over the leaves instead if large SDFs look too coarse
+function preview(v: Volume): Volume {
+  if (!(v instanceof SparseVolume)) return v;
+  let d = previews.get(v);
+  if (!d) previews.set(v, (d = v.toDense(PREVIEW_CAP)));
+  return d;
+}
+
 viewportHooks.geometry.push((geo: Geometry, ctx: DrawContext) => {
-  const hf = new Set(hfLayers(geo)), vols = geo.volumes.filter((v) => !hf.has(v)); // heightfields draw as terrain (ui/ext/heightfield.ts)
+  // heightfields draw as terrain (ui/ext/heightfield.ts)
+  const hf = new Set(hfLayers(geo)), vols = geo.volumes.filter((v) => !hf.has(v)).map(preview);
   if (!vols.length) return [];
   const det = geo.detail as Record<string, any>, vmode = String(det.vis_mode ?? 'smoke');
   if (vmode === 'off') return [];

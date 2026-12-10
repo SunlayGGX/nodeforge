@@ -43,6 +43,48 @@ export function pickFile(accept: string): Promise<File | null> {
   });
 }
 
+// ----------------------------------------------------------------------------- hotkeys ('Ctrl+Alt+Shift+Key')
+
+const KEY_NAMES = ['Escape', 'Delete', 'Space', 'Enter', 'Tab', 'Backspace', 'Insert', 'Home', 'End', 'PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
+const KEY_ALIAS: Record<string, string> = {
+  ...Object.fromEntries(KEY_NAMES.map((k) => [k.toLowerCase(), k])),
+  esc: 'Escape', del: 'Delete', ins: 'Insert', return: 'Enter', up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight',
+};
+const keyName = (k: string): string => (k === ' ' ? 'Space' : KEY_ALIAS[k.toLowerCase()] ?? (k.length === 1 ? k.toUpperCase() : k[0].toUpperCase() + k.slice(1)));
+const withMods = (ctrl: boolean, alt: boolean, shift: boolean, key: string): string =>
+  [ctrl && 'Ctrl', alt && 'Alt', shift && 'Shift', key].filter(Boolean).join('+');
+
+/** Normalizes a key description: 'shift+ctrl+s' → 'Ctrl+Shift+S', 'esc' → 'Escape'. Modifier-only or empty → ''. */
+export function normKey(s: string): string {
+  const parts = s.endsWith('++') ? [...s.slice(0, -2).split('+'), '+'] : s.split('+');
+  let ctrl = false, alt = false, shift = false, key = '';
+  for (const raw of parts) {
+    const p = raw === ' ' ? raw : raw.trim(), low = p.toLowerCase();
+    if (!p) continue;
+    if (['ctrl', 'control', 'cmd', 'command', 'meta'].includes(low)) ctrl = true;
+    else if (low === 'alt' || low === 'option') alt = true;
+    else if (low === 'shift') shift = true;
+    else key = keyName(p);
+  }
+  return key ? withMods(ctrl, alt, shift, key) : '';
+}
+
+/** Key description of a key event ('Ctrl+Shift+S'; Cmd counts as Ctrl), or '' for a bare modifier. */
+export function eventKey(e: Pick<KeyboardEvent, 'key' | 'code' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>): string {
+  if (['Control', 'Shift', 'Alt', 'Meta', 'AltGraph', 'CapsLock', 'Dead', 'Unidentified', 'Process'].includes(e.key)) return '';
+  // letters and digits follow the keyboard layout; Alt/Shift can turn them into symbols, so fall back to the physical key
+  const key = /^[a-z0-9]$/i.test(e.key) ? e.key : /^(?:Key|Digit)(\w)$/.exec(e.code)?.[1] ?? e.key;
+  return withMods(e.ctrlKey || e.metaKey, e.altKey, e.shiftKey, keyName(key));
+}
+
+/** Keys bound to more than one command: key → command ids (unbound '' entries are ignored). */
+export function keyConflicts(bindings: Record<string, string>): Map<string, string[]> {
+  const byKey = new Map<string, string[]>();
+  for (const [id, k] of Object.entries(bindings)) if (k) byKey.set(k, [...(byKey.get(k) ?? []), id]);
+  for (const [k, ids] of byKey) if (ids.length < 2) byKey.delete(k);
+  return byKey;
+}
+
 /** True when keyboard input should go to a text field rather than hotkeys. */
 export function isTyping(e: Event): boolean {
   const t = e.target as HTMLElement | null;

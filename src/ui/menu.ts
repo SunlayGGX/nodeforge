@@ -42,12 +42,17 @@ export function showMenu(items: MenuItem[], x: number, y: number, level = 0): HT
     }
     menu.append(row);
   }
-  document.body.append(menu);
-  const r = menu.getBoundingClientRect();
-  menu.style.left = Math.max(0, Math.min(x, innerWidth - r.width - 4)) + 'px';
-  menu.style.top = Math.max(0, Math.min(y, innerHeight - r.height - 4)) + 'px';
-  open.push(menu);
-  return menu;
+  return showPopup(menu, x, y);
+}
+
+/** Shows any element as a popup at screen coordinates (kept on screen); it closes like a menu (outside click, Escape). */
+export function showPopup(el: HTMLElement, x: number, y: number): HTMLElement {
+  document.body.append(el);
+  const r = el.getBoundingClientRect();
+  el.style.left = Math.max(0, Math.min(x, innerWidth - r.width - 4)) + 'px';
+  el.style.top = Math.max(0, Math.min(y, innerHeight - r.height - 4)) + 'px';
+  open.push(el);
+  return el;
 }
 
 window.addEventListener('pointerdown', (e) => {

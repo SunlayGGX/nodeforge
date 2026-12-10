@@ -260,38 +260,42 @@ export class VellumSim {
   private seen?: Int32Array;
   private stampId = 0;
 
-  /** Ground plane and collision mesh: push points out to their thickness, with Coulomb-style friction. */
   private collide(o: VellumStep) {
-    const { x, prev, w, thick, collider: M } = this, mu = o.friction;
-    const friction = (j: number, nx: number, ny: number, nz: number, pen: number) => {
-      const dx = x[j] - prev[j], dy = x[j + 1] - prev[j + 1], dz = x[j + 2] - prev[j + 2], dn = dx * nx + dy * ny + dz * nz;
-      const tx = dx - dn * nx, ty = dy - dn * ny, tz = dz - dn * nz, tl = Math.sqrt(tx * tx + ty * ty + tz * tz);
-      if (tl < 1e-12) return;
-      const k = Math.min(1, (mu * pen) / tl);
-      x[j] -= tx * k, x[j + 1] -= ty * k, x[j + 2] -= tz * k;
-    };
-    for (let i = 0; i < this.n; i++) {
-      if (w[i] === 0) continue;
-      const j = i * 3, th = thick[i];
-      if (o.ground && x[j + 1] < o.groundY + th) {
-        const pen = o.groundY + th - x[j + 1];
-        x[j + 1] = o.groundY + th;
-        friction(j, 0, 1, 0, pen);
-      }
-      if (!M) continue;
-      const mv = Math.hypot(x[j] - prev[j], x[j + 1] - prev[j + 1], x[j + 2] - prev[j + 2]);
-      if (M.closest(x[j], x[j + 1], x[j + 2], th + mv) < 0) continue;
-      const H = M.hit;
-      let nx = H[3], ny = H[4], nz = H[5];
-      // the side the point came from decides which way to push (two-sided, no tunneling through thin sheets)
-      if ((prev[j] - H[0]) * nx + (prev[j + 1] - H[1]) * ny + (prev[j + 2] - H[2]) * nz < 0) (nx = -nx), (ny = -ny), (nz = -nz);
-      const ex = x[j] - H[0], ey = x[j + 1] - H[1], ez = x[j + 2] - H[2], s = ex * nx + ey * ny + ez * nz;
-      if (s >= th) continue;
-      const d = Math.sqrt(ex * ex + ey * ey + ez * ez);
-      if (s > 0 && d > 1e-9) (nx = ex / d), (ny = ey / d), (nz = ez / d);
-      const pen = th - (s > 0 ? d : s);
-      x[j] = H[0] + nx * th, x[j + 1] = H[1] + ny * th, x[j + 2] = H[2] + nz * th;
-      friction(j, nx, ny, nz, pen);
+    collidePoints(this.x, this.prev, this.w, this.thick, this.collider, o);
+  }
+}
+
+/** Ground plane and collision mesh: pushes points (inverse mass > 0) out to their thickness, with Coulomb-style friction. Shared by the Vellum, FEM and wire solvers. */
+export function collidePoints(x: Float64Array, prev: Float64Array, w: ArrayLike<number>, thick: ArrayLike<number>, M: TriMesh | null, o: { ground: boolean; groundY: number; friction: number }) {
+  const mu = o.friction;
+  const friction = (j: number, nx: number, ny: number, nz: number, pen: number) => {
+    const dx = x[j] - prev[j], dy = x[j + 1] - prev[j + 1], dz = x[j + 2] - prev[j + 2], dn = dx * nx + dy * ny + dz * nz;
+    const tx = dx - dn * nx, ty = dy - dn * ny, tz = dz - dn * nz, tl = Math.sqrt(tx * tx + ty * ty + tz * tz);
+    if (tl < 1e-12) return;
+    const k = Math.min(1, (mu * pen) / tl);
+    x[j] -= tx * k, x[j + 1] -= ty * k, x[j + 2] -= tz * k;
+  };
+  for (let i = 0; i < w.length; i++) {
+    if (w[i] === 0) continue;
+    const j = i * 3, th = thick[i];
+    if (o.ground && x[j + 1] < o.groundY + th) {
+      const pen = o.groundY + th - x[j + 1];
+      x[j + 1] = o.groundY + th;
+      friction(j, 0, 1, 0, pen);
     }
+    if (!M) continue;
+    const mv = Math.hypot(x[j] - prev[j], x[j + 1] - prev[j + 1], x[j + 2] - prev[j + 2]);
+    if (M.closest(x[j], x[j + 1], x[j + 2], th + mv) < 0) continue;
+    const H = M.hit;
+    let nx = H[3], ny = H[4], nz = H[5];
+    // the side the point came from decides which way to push (two-sided, no tunneling through thin sheets)
+    if ((prev[j] - H[0]) * nx + (prev[j + 1] - H[1]) * ny + (prev[j + 2] - H[2]) * nz < 0) (nx = -nx), (ny = -ny), (nz = -nz);
+    const ex = x[j] - H[0], ey = x[j + 1] - H[1], ez = x[j + 2] - H[2], s = ex * nx + ey * ny + ez * nz;
+    if (s >= th) continue;
+    const d = Math.sqrt(ex * ex + ey * ey + ez * ez);
+    if (s > 0 && d > 1e-9) (nx = ex / d), (ny = ey / d), (nz = ez / d);
+    const pen = th - (s > 0 ? d : s);
+    x[j] = H[0] + nx * th, x[j + 1] = H[1] + ny * th, x[j + 2] = H[2] + nz * th;
+    friction(j, nx, ny, nz, pen);
   }
 }
