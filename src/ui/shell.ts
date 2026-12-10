@@ -11,6 +11,7 @@ import { buildPlaybar } from './playbar.ts';
 import { SHELF_SETS, shelfTools } from './shelf_registry.ts';
 import type { Shading } from './viewport/build.ts';
 import { BACKGROUNDS } from './viewport/look.ts';
+import { checkForUpdates } from './update.ts';
 
 /** Extra top-level menu items contributed by feature packs (e.g. Render). */
 export const menuContributions: Record<string, ((app: App) => MenuItem[])[]> = { File: [], Edit: [], Render: [], Assets: [], Windows: [], Help: [] };
@@ -294,6 +295,7 @@ function registerShellCommands(app: App, layout: PaneLayout): void {
   cmd('time.play', 'Play / Stop', (a) => a.play(a.playing ? 0 : 1), 'ArrowUp');
   cmd('time.start', 'Go to Start Frame', (a) => a.setFrame(a.scene.range[0]), 'ArrowDown');
   cmd('help.about', 'About Nodeforge', () => aboutDialog());
+  cmd('help.update', 'Check for Updates…', () => checkForUpdates(version));
 }
 
 // ----------------------------------------------------------------------------- shell
@@ -355,7 +357,7 @@ export function buildShell(root: HTMLElement, app: App): PaneLayout {
       c('pane.maximize'),
       ...extra('Windows'),
     ],
-    Help: () => [{ label: 'Help Browser', action: () => layout.openTab('help') }, ...extra('Help'), '-', c('help.about')],
+    Help: () => [{ label: 'Help Browser', action: () => layout.openTab('help') }, ...extra('Help'), '-', c('help.update'), c('help.about')],
   };
 
   const menubar = h('div', { className: 'menubar', role: 'menubar' }, h('span', { className: 'brand' }, 'Nodeforge'));

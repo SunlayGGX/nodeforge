@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { App, incrementName, mergePrefs, PREF_DEFAULTS, prefs } from '../src/app.ts';
 import { Scene } from '../src/core/scene.ts';
 import { eventKey, keyConflicts, normKey } from '../src/ui/dom.ts';
+import { isNewer } from '../src/ui/update.ts';
 
 const ev = (key: string, code: string, mods: { ctrl?: boolean; meta?: boolean; alt?: boolean; shift?: boolean } = {}) =>
   ({ key, code, ctrlKey: !!mods.ctrl, metaKey: !!mods.meta, altKey: !!mods.alt, shiftKey: !!mods.shift });
@@ -124,4 +125,13 @@ test('status history and progress events', () => {
   app.progress('Cook');
   app.progress(null);
   assert.deepEqual(got, [{ label: 'Render', fraction: 0.5 }, { label: 'Cook', fraction: undefined }, null]);
+});
+
+test('update check compares release tags with the app version', () => {
+  assert.ok(isNewer('v0.0.3', '0.0.2'));
+  assert.ok(isNewer('v0.1.0', '0.0.9'));
+  assert.ok(isNewer('1.0', '0.9.9'));
+  assert.ok(!isNewer('v0.0.2', '0.0.2'));
+  assert.ok(!isNewer('v0.0.10-beta', '0.0.10'));
+  assert.ok(!isNewer('v0.0.1', '0.0.2'));
 });

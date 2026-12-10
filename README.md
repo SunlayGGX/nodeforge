@@ -8,7 +8,7 @@ It is not affiliated with SideFX and does not use Houdini's name, logo or icons.
 
 ## Download
 
-- **Windows:** download `Nodeforge-0.0.2-x64.msi` from the [releases page](https://github.com/SunlayGGX/nodeforge/releases) or the [download site](https://sunlayggx.github.io/nodeforge/). The setup wizard asks for the install folder and the shortcuts; uninstall from Settings › Apps. The installer isn't code-signed yet, so SmartScreen may ask you to confirm (More info › Run anyway).
+- **Windows:** download `Nodeforge-0.0.3-x64.msi` from the [releases page](https://github.com/SunlayGGX/nodeforge/releases) or the [download site](https://sunlayggx.github.io/nodeforge/). The setup wizard asks for the install folder and the shortcuts; uninstall from Settings › Apps. The installer isn't code-signed yet, so SmartScreen may ask you to confirm (More info › Run anyway).
 - **Browser:** [run it online](https://sunlayggx.github.io/nodeforge/app/) in Chrome or Edge.
 
 ## Run from source
