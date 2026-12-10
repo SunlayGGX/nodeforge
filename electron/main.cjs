@@ -1,5 +1,5 @@
 // Desktop shell: serves the built web app (dist/) from a private app:// origin so ES modules, workers and localStorage work.
-const { app, BrowserWindow, Menu, net, protocol, shell } = require('electron');
+const { app, BrowserWindow, Menu, net, protocol, session, shell } = require('electron');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
@@ -9,6 +9,10 @@ const root = path.join(__dirname, '..', 'dist');
 if (!app.requestSingleInstanceLock()) app.quit();
 
 app.whenReady().then(() => {
+  // the app saves files as downloads: show a normal Save dialog in Documents (its title would otherwise be the blob: URL)
+  session.defaultSession.on('will-download', (_e, item) => {
+    item.setSaveDialogOptions({ title: 'Save', defaultPath: path.join(app.getPath('documents'), item.getFilename()) });
+  });
   protocol.handle('app', (req) => {
     const rel = decodeURIComponent(new URL(req.url).pathname);
     const file = path.normalize(path.join(root, rel === '/' ? 'index.html' : rel));

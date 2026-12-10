@@ -1,4 +1,9 @@
 [
+  { "file": "buildings.png", "caption": "Building generator: lots subdivided from a block, floors with window modules and roofs." },
+  { "file": "python.png", "caption": "Python Shell: real Python 3 with a hou module, next to a Python SOP." },
+  { "file": "copernicus.png", "caption": "Copernicus image network: noise, levels, normal from height and blend modes, evaluated on the GPU." },
+  { "file": "radial.png", "caption": "Scene View radial menu (C) over a VEX ripple; the Tab menu created the Mountain node." },
+  { "file": "tree.png", "caption": "Procedural tree: space-colonization branches with leaf cards." },
   { "file": "crowd.png", "caption": "Crowd: 60 skinned agents walking, running and idling around obstacles on a terrain." },
   { "file": "solaris.png", "caption": "Solaris desktop: a USD-style stage with a scene graph tree, materials, lights and a camera." },
   { "file": "character.png", "caption": "KineFX-style rigging: capture, rig pose and two-bone IK on a procedural character." },

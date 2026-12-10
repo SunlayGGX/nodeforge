@@ -8,7 +8,7 @@ It is not affiliated with SideFX and does not use Houdini's name, logo or icons.
 
 ## Download
 
-- **Windows:** download `Nodeforge-0.0.1-x64.msi` from the [releases page](https://github.com/SunlayGGX/nodeforge/releases) or the [download site](https://sunlayggx.github.io/nodeforge/). The setup wizard asks for the install folder and the shortcuts; uninstall from Settings › Apps. The installer isn't code-signed yet, so SmartScreen may ask you to confirm (More info › Run anyway).
+- **Windows:** download `Nodeforge-0.0.2-x64.msi` from the [releases page](https://github.com/SunlayGGX/nodeforge/releases) or the [download site](https://sunlayggx.github.io/nodeforge/). The setup wizard asks for the install folder and the shortcuts; uninstall from Settings › Apps. The installer isn't code-signed yet, so SmartScreen may ask you to confirm (More info › Run anyway).
 - **Browser:** [run it online](https://sunlayggx.github.io/nodeforge/app/) in Chrome or Edge.
 
 ## Run from source
@@ -19,6 +19,7 @@ npm run dev        # http://localhost:5173
 npm test           # engine tests (Node 22.6+ runs .ts directly)
 npm run build      # type check + production bundle in dist/
 node scripts/check-examples.ts   # cooks every example scene and reports node errors
+node scripts/full-app-test.mjs <path to Nodeforge.exe> <out dir>   # 76 functional checks on the desktop app, with screenshots
 ```
 
 ## Build the desktop app and the MSI (Windows)

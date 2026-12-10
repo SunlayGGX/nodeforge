@@ -45,8 +45,15 @@ imageHooks.savePNG = async (name, img) => {
 // scene (which resets the current network), and on a ?example= start before main.ts has published `nf`.
 imageHooks.showComposite = () => setTimeout(() => {
   const nf = (globalThis as { nf?: { app: any; layout: any } }).nf;
-  nf?.layout.setDesktop('Composite');
-  nf?.app.setCwd(nf.app.scene.mgr('img'));
+  if (!nf) return;
+  const prev = nf.layout.desktop === 'Composite' ? 'Build' : nf.layout.desktop;
+  nf.layout.setDesktop('Composite');
+  nf.app.setCwd(nf.app.scene.mgr('img'));
+  // the next scene loaded returns to the user's desktop (a later COP example switches again after this runs)
+  const off = nf.app.on('loaded', () => {
+    off();
+    if (nf.layout.desktop === 'Composite') nf.layout.setDesktop(prev);
+  });
 });
 
 menuContributions.Render.push((app) => [{
