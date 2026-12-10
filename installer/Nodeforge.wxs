@@ -16,6 +16,8 @@
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/SunlayGGX/nodeforge" />
     <Property Id="ARPHELPLINK" Value="https://github.com/SunlayGGX/nodeforge/issues" />
     <Property Id="ARPNOMODIFY" Value="1" />
+    <!-- shows the chosen folder as InstallLocation in Apps / Programs and Features -->
+    <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize" />
 
     <!-- Shortcut choices from the Shortcuts page (checked by default; msiexec INSTALLDESKTOPSHORTCUT="" turns one off) -->
     <Property Id="INSTALLDESKTOPSHORTCUT" Value="1" Secure="yes" />
