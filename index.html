@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nodeforge 0.0.4 · procedural node-based 3D</title>
+<meta name="description" content="Nodeforge is a free, open-source procedural 3D tool built on node networks: modeling, simulation, rendering. Download for Windows or run it in your browser.">
+<link rel="icon" href="icon.png">
+<style>
+  :root { --bg: #232527; --panel: #2d3033; --line: #3d4145; --text: #dde3e8; --dim: #98a3ad; --accent: #f2c14e; --teal: #7fd6c2; --blue: #2f6f8f; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.55 "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  a { color: var(--teal); }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+  header { border-bottom: 1px solid var(--line); background: #1d1f21; }
+  header .wrap { display: flex; align-items: center; gap: 12px; height: 60px; }
+  header img { width: 32px; height: 32px; }
+  header b { font-size: 18px; letter-spacing: .3px; }
+  header nav { margin-left: auto; display: flex; gap: 22px; }
+  header nav a { color: var(--dim); text-decoration: none; }
+  header nav a:hover { color: var(--text); }
+  .hero { padding: 64px 0 40px; display: grid; grid-template-columns: 1.05fr 1fr; gap: 48px; align-items: center; }
+  h1 { font-size: 44px; line-height: 1.1; margin: 0 0 16px; }
+  h1 span { color: var(--accent); }
+  .lead { color: var(--dim); font-size: 18px; margin: 0 0 28px; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 12px; }
+  .btn { display: inline-flex; flex-direction: column; padding: 12px 22px; border-radius: 8px; text-decoration: none; font-weight: 600; border: 1px solid var(--line); color: var(--text); background: var(--panel); }
+  .btn small { font-weight: 400; color: var(--dim); font-size: 13px; }
+  .btn.primary { background: var(--accent); color: #1d1f21; border-color: var(--accent); }
+  .btn.primary small { color: #4a3d16; }
+  .btn:hover { filter: brightness(1.08); }
+  .meta { margin-top: 14px; color: var(--dim); font-size: 13px; }
+  .shot { width: 100%; border-radius: 10px; border: 1px solid var(--line); box-shadow: 0 20px 60px rgba(0,0,0,.45); display: block; }
+  section { padding: 40px 0; border-top: 1px solid var(--line); }
+  h2 { font-size: 26px; margin: 0 0 20px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; }
+  .card h3 { margin: 0 0 6px; font-size: 17px; color: var(--accent); }
+  .card p { margin: 0; color: var(--dim); font-size: 14.5px; }
+  .gallery { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+  .gallery figure { margin: 0; }
+  .gallery figcaption { color: var(--dim); font-size: 14px; margin-top: 6px; }
+  ol li, ul li { margin: 4px 0; }
+  code { background: #1b1d1f; border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px; font-size: 14px; }
+  footer { padding: 28px 0 48px; color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); }
+  @media (max-width: 860px) { .hero, .grid, .gallery { grid-template-columns: 1fr; } h1 { font-size: 34px; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <img src="icon.png" alt="">
+    <b>Nodeforge</b>
+    <nav aria-label="Main">
+      <a href="#features">Features</a>
+      <a href="#install">Install</a>
+      <a href="https://github.com/SunlayGGX/nodeforge">Source</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  <div class="hero">
+    <div>
+      <h1>Procedural 3D, <span>one node at a time.</span></h1>
+      <p class="lead">Nodeforge is a free, open-source procedural tool built on node networks: model, simulate, rig and render by wiring nodes, with every step editable and animatable.</p>
+      <div class="buttons">
+        <a class="btn primary" href="https://github.com/SunlayGGX/nodeforge/releases/download/v0.0.4/Nodeforge-0.0.4-x64.msi">Download for Windows <small>Nodeforge-0.0.4-x64.msi · 128 MB</small></a>
+        <a class="btn" href="app/">Run in your browser <small>No install, Chrome or Edge</small></a>
+      </div>
+      <p class="meta">Version 0.0.4 · Windows 10/11 64-bit · MIT license · <a href="https://github.com/SunlayGGX/nodeforge/releases">all releases</a></p>
+    </div>
+    <img class="shot" src="shots/render.png" alt="Nodeforge window: a terrain with scattered spheres in the viewport next to its GPU path-traced render">
+  </div>
+
+  <section id="features">
+    <h2>What's inside</h2>
+    <div class="grid">
+      <div class="card"><h3>Node networks</h3><p>Houdini-style contexts (OBJ, SOP, VOP, DOP, LOP, MAT, COP, CHOP, TOP, ROP), subnetworks, digital assets, expressions and keyframes.</p></div>
+      <div class="card"><h3>Procedural modeling</h3><p>Hundreds of geometry nodes: booleans, fracture, remesh, sweeps, NURBS, UV unwrap and layout, packed primitives, groups and attributes.</p></div>
+      <div class="card"><h3>VEX wrangles</h3><p>Write VEX over points, vertices or primitives: @attributes, vectors, matrices, arrays and 235 built-in functions.</p></div>
+      <div class="card"><h3>Simulation</h3><p>Particles, Vellum cloth and hair, rigid bodies, FLIP fluids, pyro smoke and fire, MPM snow and sand, ocean spectra.</p></div>
+      <div class="card"><h3>Terrain and volumes</h3><p>Heightfields with noise, erosion and masks; volume and SDF tools; scattering by mask.</p></div>
+      <div class="card"><h3>Characters and crowds</h3><p>Skeletons, capture and skinning, IK, motion clips and crowds of agents with steering.</p></div>
+      <div class="card"><h3>USD-style stage</h3><p>Lay out scenes as a prim hierarchy with materials, lights and cameras; export .usda.</p></div>
+      <div class="card"><h3>Path-traced rendering</h3><p>Progressive GPU and CPU path tracing with physically based materials, lights, volumes and denoising.</p></div>
+      <div class="card"><h3>Familiar interface</h3><p>Dark desktop with shelves, tabbed panes, network editor, parameter editor, spreadsheet and animation editor.</p></div>
+    </div>
+  </section>
+
+  <section id="gallery">
+    <h2>Screenshots</h2>
+    <div class="gallery">
+      <figure><img class="shot" src="shots/buildings.png" alt="Building generator: lots subdivided from a block, floors with window modules and roofs." loading="lazy"><figcaption>Building generator: lots subdivided from a block, floors with window modules and roofs.</figcaption></figure>
+      <figure><img class="shot" src="shots/python.png" alt="Python Shell: real Python 3 with a hou module, next to a Python SOP." loading="lazy"><figcaption>Python Shell: real Python 3 with a hou module, next to a Python SOP.</figcaption></figure>
+      <figure><img class="shot" src="shots/copernicus.png" alt="Copernicus image network: noise, levels, normal from height and blend modes, evaluated on the GPU." loading="lazy"><figcaption>Copernicus image network: noise, levels, normal from height and blend modes, evaluated on the GPU.</figcaption></figure>
+      <figure><img class="shot" src="shots/radial.png" alt="Scene View radial menu (C) over a VEX ripple; the Tab menu created the Mountain node." loading="lazy"><figcaption>Scene View radial menu (C) over a VEX ripple; the Tab menu created the Mountain node.</figcaption></figure>
+      <figure><img class="shot" src="shots/tree.png" alt="Procedural tree: space-colonization branches with leaf cards." loading="lazy"><figcaption>Procedural tree: space-colonization branches with leaf cards.</figcaption></figure>
+      <figure><img class="shot" src="shots/crowd.png" alt="Crowd: 60 skinned agents walking, running and idling around obstacles on a terrain." loading="lazy"><figcaption>Crowd: 60 skinned agents walking, running and idling around obstacles on a terrain.</figcaption></figure>
+      <figure><img class="shot" src="shots/solaris.png" alt="Solaris desktop: a USD-style stage with a scene graph tree, materials, lights and a camera." loading="lazy"><figcaption>Solaris desktop: a USD-style stage with a scene graph tree, materials, lights and a camera.</figcaption></figure>
+      <figure><img class="shot" src="shots/character.png" alt="KineFX-style rigging: capture, rig pose and two-bone IK on a procedural character." loading="lazy"><figcaption>KineFX-style rigging: capture, rig pose and two-bone IK on a procedural character.</figcaption></figure>
+      <figure><img class="shot" src="shots/terrain.png" alt="Heightfields: noise, hydraulic erosion, a slope mask (red) and trees scattered by mask." loading="lazy"><figcaption>Heightfields: noise, hydraulic erosion, a slope mask (red) and trees scattered by mask.</figcaption></figure>
+      <figure><img class="shot" src="shots/nurbs.png" alt="NURBS and Bezier surfaces drawn from their control hulls, fit and skin operators." loading="lazy"><figcaption>NURBS and Bezier surfaces drawn from their control hulls, fit and skin operators.</figcaption></figure>
+      <figure><img class="shot" src="shots/uv.png" alt="UV flatten and layout with the UV View pane." loading="lazy"><figcaption>UV flatten and layout with the UV View pane.</figcaption></figure>
+      <figure><img class="shot" src="shots/mpm.png" alt="MPM snow: a snowball hits the ground and breaks apart." loading="lazy"><figcaption>MPM snow: a snowball hits the ground and breaks apart.</figcaption></figure>
+    </div>
+  </section>
+
+  <section id="install">
+    <h2>Install</h2>
+    <ol>
+      <li>Download <a href="https://github.com/SunlayGGX/nodeforge/releases/download/v0.0.4/Nodeforge-0.0.4-x64.msi">Nodeforge-0.0.4-x64.msi</a> and open it.</li>
+      <li>The setup wizard asks you to accept the license, choose who it is for (only you, with no administrator rights needed, or everyone on the computer), choose the install folder and pick the desktop and Start menu shortcuts.</li>
+      <li>The installer is not code-signed yet, so Windows SmartScreen may warn you. Choose <b>More info</b>, then <b>Run anyway</b>.</li>
+      <li>To uninstall, open <b>Settings › Apps › Installed apps</b> (or <b>Programs and Features</b>) and remove Nodeforge.</li>
+    </ol>
+    <p>Prefer not to install anything? The <a href="app/">browser version</a> is the same app. Scenes autosave in the browser; use File › Save to keep <code>.nfscene</code> files.</p>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    Nodeforge 0.0.4 · MIT license · <a href="https://github.com/SunlayGGX/nodeforge">github.com/SunlayGGX/nodeforge</a><br>
+    Nodeforge is an independent project inspired by node-based procedural workflows such as SideFX Houdini. It is not affiliated with, endorsed by or sponsored by Side Effects Software Inc. Houdini is a trademark of Side Effects Software Inc.
+  </div>
+</footer>
+</body>
+</html>
