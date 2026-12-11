@@ -1,6 +1,6 @@
 <!--
-  Wizard UI: the standard WixUI_InstallDir sequence (from the WiX Toolset v5 UI extension, MS-RL) with an extra
-  Shortcuts page between the install folder page and the ready-to-install page.
+  Wizard UI: the standard WixUI_InstallDir sequence (from the WiX Toolset v5 UI extension, MS-RL) with two extra
+  pages: Install For (only me / everyone) before the install folder page, and Shortcuts after it.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Fragment>
@@ -29,9 +29,26 @@
       <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed AND PATCH" />
 
       <Publish Dialog="LicenseAgreementDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" />
-      <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Condition="LicenseAccepted = &quot;1&quot;" />
+      <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="ScopeDlg" Condition="LicenseAccepted = &quot;1&quot;" />
 
-      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="LicenseAgreementDlg" />
+      <!-- Scope: everyone = ALLUSERS 1 (Windows asks for elevation). Only me: in the wizard ALLUSERS is empty so the stock
+           pages draw Install without the UAC shield (they test ALLUSERS); the Install click then switches to the dual-purpose
+           per-user context (ALLUSERS 2 + MSIINSTALLPERUSER 1), the one Windows Installer 5 installs without any UAC prompt.
+           The folder follows the scope; system folders (Start menu, desktop) re-resolve in the execute sequence. -->
+      <Publish Dialog="ScopeDlg" Control="Back" Event="NewDialog" Value="LicenseAgreementDlg" />
+      <Publish Dialog="ScopeDlg" Control="Next" Property="ALLUSERS" Value="{}" Order="1" Condition="INSTALLSCOPE = &quot;user&quot;" />
+      <Publish Dialog="ScopeDlg" Control="Next" Property="ALLUSERS" Value="1" Order="1" Condition="INSTALLSCOPE = &quot;machine&quot;" />
+      <Publish Dialog="ScopeDlg" Control="Next" Property="MSIINSTALLPERUSER" Value="{}" Order="1" Condition="INSTALLSCOPE = &quot;machine&quot;" />
+      <!-- the upgrade search ran before this page in the default (per-user) scope, skipping per-machine copies, and the
+           execute sequence does not repeat it: search again in the chosen scope so the older version gets replaced -->
+      <Publish Dialog="ScopeDlg" Control="Next" Event="DoAction" Value="FindRelatedProducts" Order="2" />
+      <Publish Dialog="VerifyReadyDlg" Control="InstallNoShield" Property="ALLUSERS" Value="2" Order="0" Condition="INSTALLSCOPE = &quot;user&quot;" />
+      <Publish Dialog="VerifyReadyDlg" Control="InstallNoShield" Property="MSIINSTALLPERUSER" Value="1" Order="0" Condition="INSTALLSCOPE = &quot;user&quot;" />
+      <Publish Dialog="ScopeDlg" Control="Next" Property="INSTALLFOLDER" Value="[LocalAppDataFolder]Programs\Nodeforge\" Order="2" Condition="INSTALLSCOPE = &quot;user&quot;" />
+      <Publish Dialog="ScopeDlg" Control="Next" Property="INSTALLFOLDER" Value="[%ProgramW6432]\Nodeforge\" Order="2" Condition="INSTALLSCOPE = &quot;machine&quot;" />
+      <Publish Dialog="ScopeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="3" />
+
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="ScopeDlg" />
       <Publish Dialog="InstallDirDlg" Control="Next" Event="SetTargetPath" Value="[WIXUI_INSTALLDIR]" Order="1" />
       <Publish Dialog="InstallDirDlg" Control="Next" Event="DoAction" Value="WixUIValidatePath_X64" Order="2" Condition="NOT WIXUI_DONTVALIDATEPATH" />
       <Publish Dialog="InstallDirDlg" Control="Next" Event="SpawnDialog" Value="InvalidDirDlg" Order="3" Condition="NOT WIXUI_DONTVALIDATEPATH AND WIXUI_INSTALLDIR_VALID&lt;&gt;&quot;1&quot;" />
@@ -68,6 +85,28 @@
         <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
         <Control Id="DesktopShortcut" Type="CheckBox" X="20" Y="64" Width="320" Height="17" Property="INSTALLDESKTOPSHORTCUT" CheckBoxValue="1" Text="Create a &amp;desktop shortcut" />
         <Control Id="StartMenuShortcut" Type="CheckBox" X="20" Y="86" Width="320" Height="17" Property="INSTALLSTARTMENUSHORTCUT" CheckBoxValue="1" Text="Create a &amp;Start menu shortcut" />
+      </Dialog>
+
+      <Dialog Id="ScopeDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)" />
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="Choose who can use [ProductName] on this computer." />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="200" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Install For" />
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="!(loc.InstallDirDlgBannerBitmap)" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Scope" Type="RadioButtonGroup" X="20" Y="58" Width="330" Height="110" Property="INSTALLSCOPE">
+          <RadioButtonGroup Property="INSTALLSCOPE">
+            <RadioButton Value="user" X="0" Y="0" Width="320" Height="16" Text="Only for &amp;me ([LogonUser])" />
+            <RadioButton Value="machine" X="0" Y="56" Width="320" Height="16" Text="For &amp;everyone who uses this computer" />
+          </RadioButtonGroup>
+        </Control>
+        <Control Id="UserText" Type="Text" X="33" Y="76" Width="317" Height="28" NoPrefix="yes" Text="Installs in your user folder. No administrator rights needed; other people who use this computer won't see it." />
+        <Control Id="MachineText" Type="Text" X="33" Y="132" Width="317" Height="28" NoPrefix="yes" Text="Installs in Program Files for every user. Needs administrator rights (Windows asks for permission)." />
+        <Control Id="UpgradeNote" Type="Text" X="20" Y="180" Width="330" Height="28" NoPrefix="yes" Hidden="yes" ShowCondition="PERMACHINEEXE AND NOT PERUSEREXE" Text="[ProductName] is already installed for everyone on this computer: keep that choice to upgrade it in place (choosing only me would install a second copy)." />
       </Dialog>
 
     </UI>

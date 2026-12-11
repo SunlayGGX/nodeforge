@@ -5,7 +5,7 @@
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="Nodeforge" Manufacturer="Nodeforge" Version="$(Version)" Language="1033"
-           UpgradeCode="E5EFCF65-D898-42CF-8D69-42ABD8F4E7E8" Scope="perMachine" InstallerVersion="500">
+           UpgradeCode="E5EFCF65-D898-42CF-8D69-42ABD8F4E7E8" Scope="perUserOrMachine" InstallerVersion="500">
     <SummaryInformation Description="Nodeforge $(Version) Setup" />
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
@@ -22,6 +22,24 @@
     <!-- Shortcut choices from the Shortcuts page (checked by default; msiexec INSTALLDESKTOPSHORTCUT="" turns one off) -->
     <Property Id="INSTALLDESKTOPSHORTCUT" Value="1" Secure="yes" />
     <Property Id="INSTALLSTARTMENUSHORTCUT" Value="1" Secure="yes" />
+
+    <!-- Install scope (Install For page). Dual-purpose package: silent installs default to per-user
+         (Windows Installer then redirects Program Files, Start menu and desktop to the user's folders);
+         msiexec ALLUSERS=1 installs for everyone. The page preselects "everyone" when a per-machine copy
+         (0.0.1 to 0.0.3 were per-machine only) is already there, so the upgrade replaces it instead of
+         installing a second copy: an upgrade only finds older versions installed in the same scope. -->
+    <Property Id="INSTALLSCOPE" Value="user" />
+    <Property Id="PERMACHINEEXE">
+      <DirectorySearch Id="PerMachineDir" Path="[%ProgramW6432]\Nodeforge" Depth="0">
+        <FileSearch Id="PerMachineExe" Name="Nodeforge.exe" />
+      </DirectorySearch>
+    </Property>
+    <Property Id="PERUSEREXE">
+      <DirectorySearch Id="PerUserDir" Path="[%LOCALAPPDATA]\Programs\Nodeforge" Depth="0">
+        <FileSearch Id="PerUserExe" Name="Nodeforge.exe" />
+      </DirectorySearch>
+    </Property>
+    <SetProperty Id="INSTALLSCOPE" Value="machine" Sequence="ui" Before="CostInitialize" Condition="PERMACHINEEXE AND NOT PERUSEREXE" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Nodeforge" />
@@ -48,7 +66,7 @@
       <ComponentRef Id="DesktopShortcut" />
     </Feature>
 
-    <!-- Wizard: Welcome, License, Install folder, Shortcuts, Ready, Progress, Finish (with "Launch Nodeforge") -->
+    <!-- Wizard: Welcome, License, Install for, Install folder, Shortcuts, Ready, Progress, Finish (with "Launch Nodeforge") -->
     <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
     <WixVariable Id="WixUILicenseRtf" Value="installer\license.rtf" />
     <WixVariable Id="WixUIBannerBmp" Value="build\installer-banner.bmp" />
